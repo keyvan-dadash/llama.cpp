@@ -65,6 +65,10 @@ bool prefill_kernel_ready() noexcept {
 // different coefficient provider. The GGML attention mask, not a guessed
 // prefix+t+1, determines which KV-cache slots are visible to each token.
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic)
+#include "rvv1024_wo4.inc"
+
+// Compile each experiment separately: no mode branches in the QK/PV MACs.
+template<int BQ, bool WO4>
 [[maybe_unused]] static void fused_three_head_prefill_group(
         ggml_tensor * parts, int group) {
     constexpr size_t VL = 64;     // 64 FP32 lanes in m2 at VLEN=1024
@@ -260,7 +264,7 @@ bool prefill_kernel_ready() noexcept {
 
     // Experiment: project four tokens while each packed W_Q block is resident.
     // This is ordinary, cacheable per-worker stack storage (3 KiB), not a
-    // hardware scratchpad or pinned L1. Attention and W_O remain two-token.
+    // hardware scratchpad or pinned L1. Independent of the BQ/W_O mode.
     alignas(64) _Float16 q_four[4][Q_HEADS_TILE][HEAD_DIM];
 
     const auto project_q_four = [&](int64_t first_token) {
@@ -364,14 +368,14 @@ bool prefill_kernel_ready() noexcept {
         __asm__ __volatile__("" : "+m"(q_four));
     };
 
-    // The sole RVV1024 attention path: K-column QK, paired queries, BQ8.
+    // Shared K-column QK/PV4 body, specialized on BQ and W_O mode.
 #include "rvv1024_bq8.inc"
 
 
 }
 #endif // standard RVV available
 
-// New single-token path. Existing BQ8 prefill implementation is unchanged.
+// Single-token decode path: independent of the prefill experiments.
 #include "rvv1024_decode6_split4.inc"
 
 void forward_q_attn_wo(ggml_tensor * parts, int ith, int nth, void * userdata) {
@@ -390,16 +394,31 @@ void forward_q_attn_wo(ggml_tensor * parts, int ith, int nth, void * userdata) {
     }
     GGML_ASSERT(prefill_kernel_ready()); // checks THIS worker's RVV width
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_zvfh)
-    /*if (ith == 0) {*/
-        /*fprintf(stderr,*/
-                /*"RVV1024 FUSED EXECUTING: tokens=%lld, threads=%d, vlenb=%zu\n",*/
-                /*(long long) parts->ne[1], nth,*/
-                /*(size_t) __riscv_vlenb());*/
-    /*}*/
+    // Process-lifetime choices. Keep BQ8/W_O2 as the default control.
+    static const bool bq16 = [] {
+        const char * env = std::getenv("GGML_RVV1024_PREFILL_BQ");
+        GGML_ASSERT(!env || std::strcmp(env, "8") == 0 || std::strcmp(env, "16") == 0);
+        return env && std::strcmp(env, "16") == 0;
+    }();
+    static const bool wo4 = [] {
+        const char * env = std::getenv("GGML_RVV1024_PREFILL_WO_TOKENS");
+        GGML_ASSERT(!env || std::strcmp(env, "2") == 0 || std::strcmp(env, "4") == 0);
+        return env && std::strcmp(env, "4") == 0;
+    }();
     for (int group = ith; group < N_Q_GROUPS; group += nth) {
-        // This processes all prompt tokens for three Q heads together:
-        // ONE shared K/V traversal, three softmax states, direct partial W_O.
-        fused_three_head_prefill_group(parts, group);
+        if (bq16) {
+            if (wo4) {
+                fused_three_head_prefill_group<16, true>(parts, group);
+            } else {
+                fused_three_head_prefill_group<16, false>(parts, group);
+            }
+        } else {
+            if (wo4) {
+                fused_three_head_prefill_group<8, true>(parts, group);
+            } else {
+                fused_three_head_prefill_group<8, false>(parts, group);
+            }
+        }
     }
 #else
     GGML_ABORT("RVV1024: fused prefill requires 1024-bit RVV with Zvfh");

@@ -17,6 +17,7 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+struct llama_fusion;
 struct llama_model;
 
 // available models
@@ -753,6 +754,9 @@ struct llama_model {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
     std::string name = "n/a";
+
+    // Optional generated attention package, owned for the model lifetime.
+    std::unique_ptr<llama_fusion> fusion;
 
     llama_hparams hparams = {};
     llama_vocab   vocab;

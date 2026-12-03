@@ -1,14 +1,14 @@
-// RVV1024 BQ8 attention: vectorize QK across 64 KV positions.
+// RVV1024 BQ8/BQ16 attention: vectorize QK across 64 KV positions.
 // Four queries x three heads share each K column; odd tails use the same path.
 // Widening FP16 FMA accumulates up to 12 score vectors.
 // PV4-only: scalar probabilities with four-query reuse of each V load.
 {
-    // One RVV1024 path: BQ8, K columns and FP16 widening FMA.
-        constexpr int BQ = 8;
+    // BQ is a compile-time macro-tile; the QK/PV register tile stays at 4.
+        static_assert(BQ == 8 || BQ == 16, "unsupported prefill macro-tile");
         constexpr int BK = 64;
         constexpr int H = static_cast<int>(Q_HEADS_TILE);
 
-        // 22,080 bytes/core: U, Q and the final Q8 buffers are addressable
+        // BQ8: 22,080 bytes/core; BQ16: 44,160 bytes/core. U, Q and Q8 are
         // scratch. This is in addition to the original 3 KiB q_four array;
         // neither L1 nor L2 residency is guaranteed for RVV memory accesses.
         struct alignas(64) tile_scratch {
@@ -19,8 +19,8 @@
             float m[BQ][H];
             float l[BQ][H];
         } s;
-        static_assert(sizeof(tile_scratch) <= 24 * 1024,
-                      "eight-query scratch unexpectedly large");
+        static_assert(sizeof(tile_scratch) <= BQ * 3 * 1024,
+                      "prefill macro-tile scratch unexpectedly large");
 
         const auto zero = __riscv_vfmv_v_f_f32m2(0.0f, VL);
         const ptrdiff_t v_step = static_cast<ptrdiff_t>(v_trans ? vc->nb[2] : vc->nb[0]);
@@ -31,7 +31,8 @@
         static std::atomic_flag once = ATOMIC_FLAG_INIT;
         if (!once.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr,
-                "[RVV1024] BQ8 KCOL-QK: 4 queries x 3 heads, 64 KV lanes, PV4 scalar P + vfmacc.vf (4-query V reuse)\n");
+                "[RVV1024] BQ%d KCOL-QK: 4 queries x 3 heads, 64 KV lanes, PV4 scalar P + vfmacc.vf; W_O=%d tokens\n",
+                BQ, WO4 ? 4 : 2);
         }
 
         for (int64_t qb = 0; qb < prepared->ne[1]; qb += BQ) {
@@ -391,12 +392,36 @@
                 }
             }
 
-            // W_O output-subtile-major for reuse of each 60 KiB group subtile
-            // across four query pairs. Each actual inner W_O call still uses
-            // register-resident FP32 partial sums and the existing microkernel.
+            // W_O output-subtile-major for reuse of each 60 KiB packed panel.
+            // WO4 uses two 64-lane passes over its existing 256-output ABI.
             for (int yt = 0; yt < WO_SUBTILES; ++yt) {
                 const uint8_t * ws = wo_tile + static_cast<size_t>(yt) * WO_SUBTILE_BYTES;
-                for (int t = 0; t < active; t += 2) {
+                int first_tail = 0;
+                if constexpr (WO4) {
+                    first_tail = active - active % 4;
+                    // Keep one 128-output (logically 30 KiB) half-panel hot
+                    // across all full groups of four tokens before the next half.
+                    for (size_t half = 0; half < WO_VL; half += VL) {
+                        for (int t = 0; t < first_tail; t += 4) {
+                            const int8_t (*x[4])[QK] = {
+                                s.q8[t], s.q8[t+1], s.q8[t+2], s.q8[t+3]
+                            };
+                            const float * xs[4] = {
+                                s.scales[t], s.scales[t+1], s.scales[t+2], s.scales[t+3]
+                            };
+                            float * y[4];
+                            for (int i = 0; i < 4; ++i) {
+                                y[i] = reinterpret_cast<float *>(
+                                    static_cast<uint8_t *>(parts->data) +
+                                    group * parts->nb[2] + (qb + t + i) * parts->nb[1]) +
+                                    yt * WO_SUBTILE_OUTPUTS;
+                            }
+                            prefill_wo_four_half(ws, x, xs, y, half);
+                        }
+                    }
+                }
+                // Existing WO2/WO1 kernels also handle the remaining 0-3 tokens.
+                for (int t = first_tail; t < active; t += 2) {
                     float * y0 = reinterpret_cast<float *>(
                         static_cast<uint8_t *>(parts->data) +
                         group * parts->nb[2] + (qb + t) * parts->nb[1]);

@@ -10,6 +10,7 @@
 #include "llama-model-loader.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
+#include "llama-fusion.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -22,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
@@ -363,6 +365,15 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         if (params.vocab_only) {
             LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
             return {0, model_ptr.release()};
+        }
+
+        // Stage 6A only: validate and retain a package. No graph dispatch yet.
+        // Explicit opt-in failures are model-load errors, not silent fallback.
+        if (const char * dir = std::getenv("LLAMA_FUSION_DIR"); dir && *dir) {
+            model->fusion = llama_fusion::load(dir, *model, ml);
+            const auto & f = *model->fusion;
+            LLAMA_LOG_INFO("%s: Fusion package loaded: %d groups, %d workers, VLEN=%d, %.2f MiB (loading only; graph unchanged)\n",
+                    __func__, f.group_count, f.worker_count, f.vlen_bits, f.mapped_bytes / 1048576.0);
         }
 
         if (!model->load_tensors(ml)) {

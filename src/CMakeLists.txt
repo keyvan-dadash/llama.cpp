@@ -19,6 +19,7 @@ set(LLAMA_CORE_SOURCES
     llama-grammar.cpp
     llama-graph.cpp
     llama-rvv1024-scaffold.cpp
+    llama-fusion.cpp
     llama-hparams.cpp
     llama-impl.cpp
     llama-io.cpp
@@ -74,6 +75,15 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml)
+
+option(LLAMA_FUSION "llama: load generated Fusion packages (Linux)" OFF)
+if (LLAMA_FUSION)
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "LLAMA_FUSION currently requires Linux")
+    endif()
+    target_compile_definitions(llama PRIVATE LLAMA_FUSION_DLOPEN)
+    target_link_libraries(llama PRIVATE vendor::nlohmann vendor::hash ${CMAKE_DL_LIBS})
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
