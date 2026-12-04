@@ -6,6 +6,7 @@
 #if defined(LLAMA_FUSION_DLOPEN) && defined(__riscv)
 #include "llama-fusion.h"
 #include "llama-fusion-abi.h"
+#include "llama-fusion-profile.h"
 #include "llama-kv-cache.h"
 #include "llama-impl.h"
 #include "ggml.h"
@@ -192,6 +193,13 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
     GGML_ASSERT(w.scratch_bytes <= std::numeric_limits<size_t>::max() - 63);
     std::vector<uint8_t> storage(w.scratch_bytes ? w.scratch_bytes + 63 : 0);
     void * scratch = w.scratch_bytes ? reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(storage.data()) + 63) & ~uintptr_t(63)) : nullptr;
+    const int64_t profile_depth = fusion_profile::depth();
+    const bool profiling = profile_depth >= 0 && history > profile_depth;
+    fusion_profile::worker_sample sample{};
+    if (profiling) {
+        GGML_ASSERT(f.phase);
+        sample.begin = fusion_profile::now_ns();
+    }
     for (int64_t t = 0; t < nt; t += l.macro_tokens) {
         FusionArgs a{};
         a.ntokens = int(std::min<int64_t>(l.macro_tokens, nt - t));
@@ -209,9 +217,21 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
         a.mask = static_cast<const float *>(mask->data) + size_t(t) * history;
         a.attention_scale = attn.attention_scale;
         a.partial_y = out + size_t(t) * g.n;
-        if (f.prefill(l.group, ith, &a, scratch) != 0) {
+        if (profiling) {
+            // Same scratch and same worker-local order; no extra barriers.
+            for (int phase = 0; phase < 3; ++phase) {
+                const auto begin = fusion_profile::now_ns();
+                const int rc = f.phase(l.group, ith, phase, &a, scratch);
+                sample.ns[phase] += fusion_profile::now_ns() - begin;
+                if (rc != 0) GGML_ABORT("Fusion: profiling phase rejected invocation");
+            }
+        } else if (f.prefill(l.group, ith, &a, scratch) != 0) {
             GGML_ABORT("Fusion: generated prefill rejected invocation (check VLEN, ABI and worker placement)");
         }
+    }
+    if (profiling) {
+        sample.end = fusion_profile::now_ns();
+        fusion_profile::record(parts, {l.group, l.macro_tokens, nt, history, nth}, ith, sample);
     }
     // Report each worker once after an actual multi-tile prefill. The CPU
     // is an observation, not an affinity guarantee: use strict CPU masks.
