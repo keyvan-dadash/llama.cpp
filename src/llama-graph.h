@@ -1156,13 +1156,16 @@ struct llm_graph_context {
             llm_graph_input_attn_kv * inp,
                           int il) const;
 
-    // Stage 6B.2: opt-in generated Qwen2 prefill; nullptr uses the normal path.
-    ggml_tensor * build_attn_fusion_qwen2(
+    // Stage 6C.B: shared opt-in generated prefill; nullptr uses the normal path.
+    // Pass the architecture's actual RoPE factors (if any) and attention scale.
+    ggml_tensor * build_attn_fusion(
             const llama_model & model,
             const llama_layer & layer,
                   ggml_tensor * x_norm,
                   ggml_tensor * inp_pos,
             llm_graph_input_attn_kv * inp,
+                  ggml_tensor * rope_factors,
+                        float   kq_scale,
                           int il) const;
 
     // compute Q, K, V projections with optional bias and reshape

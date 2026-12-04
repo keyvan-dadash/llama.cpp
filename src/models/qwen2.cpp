@@ -117,7 +117,8 @@ llama_model_qwen2::graph::graph(const llama_model & model, const llm_graph_param
         // handwritten kernel uses block-major columns and must not read them.
         // The generated builder handles prefill only; loaded-package decode
         // falls back to GGML and still updates the generated K columns.
-        if (ggml_tensor * generated = build_attn_fusion_qwen2(model, model.layers[il], cur, inp_pos, inp_attn, il)) {
+        if (ggml_tensor * generated = build_attn_fusion(model, model.layers[il], cur, inp_pos, inp_attn,
+                    nullptr, 1.0f/sqrtf(float(n_embd_head)), il)) {
             cur = generated;
         } else if (ggml_tensor * rvv = model.fusion ? nullptr :
                 build_attn_rvv1024_qwen2(model.layers[il], cur, inp_pos, inp_attn, il)) {

@@ -1,4 +1,4 @@
-// Stage 6C.A: geometry-driven generated Qwen2 prefill adapter. No new thread pool,
+// Stage 6C.B: shared generated Qwen2 / Llama prefill adapter. No new thread pool,
 // no generated decode, no TCM, and no attempt to enforce panel cache waves.
 #include "llama-graph.h"
 #include "llama-model.h"
@@ -37,14 +37,18 @@ struct fusion_geometry {
     size_t prepared_bytes_per_token() const { return x_bytes() + 2 * cs_bytes(); }
 };
 
-struct rope_config {
+// Shared immutable graph metadata. Keep it within GGML_MAX_OP_PARAMS;
+// dispatch borrows the same graph-lifetime storage used by prepare.
+struct attention_config {
     float base, scale;
     fusion_geometry geometry;
+    float attention_scale;
+    int rope_mode; // Fusion ABI: 1 = split-half, 2 = interleaved
 };
 struct dispatch_config {
     const llama_fusion * package;
     const llama_fusion::layer * layer;
-    fusion_geometry geometry;
+    const void * attention_meta;
 };
 
 // Keep the userdata in graph metadata, just like the handwritten scaffold.
@@ -61,7 +65,7 @@ void * graph_userdata(ggml_context * ctx, const T & value) {
 // Separate arrays, NOT an interleaved per-token struct: ABI 2 expects dense
 // X/cos/sin rows. Each task writes disjoint tokens in all three arrays.
 void prepare(ggml_tensor * dst, int ith, int nth, void * userdata) {
-    rope_config cfg;
+    attention_config cfg;
     std::memcpy(&cfg, userdata, sizeof(cfg));
     const auto * x = dst->src[0];
     const auto * pos = dst->src[1];
@@ -77,7 +81,7 @@ void prepare(ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto * base = static_cast<uint8_t *>(dst->data);
     auto * c = reinterpret_cast<float *>(base + size_t(nt) * x_bytes);
     auto * s = c + size_t(nt) * rope_pairs;
-    // Same recurrence as ggml_rope_cache_init for plain NEOX RoPE with
+    // Same recurrence as ggml_rope_cache_init for plain NEOX or NORMAL RoPE with
     // ext_factor=0, attn_factor=1, and no frequency-factor tensor.
     const float theta_scale = std::pow(cfg.base, -2.0f / float(g.rope_dims));
     for (int64_t t = ith; t < nt; t += nth) {
@@ -123,7 +127,9 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
     std::memcpy(&cfg, userdata, sizeof(cfg));
     const auto & f = *cfg.package;
     const auto & l = *cfg.layer;
-    const auto & g = cfg.geometry;
+    attention_config attn;
+    std::memcpy(&attn, cfg.attention_meta, sizeof(attn));
+    const auto & g = attn.geometry;
     const size_t q8_blocks = g.q8_blocks(), rope_pairs = g.rope_pairs(), x_bytes = g.x_bytes();
     if (nth != f.worker_count || ith < 0 || ith >= nth) {
         GGML_ABORT("Fusion: generated prefill needs exactly the package worker count in GGML threads");
@@ -174,13 +180,13 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
         a.wq = w.wq;
         a.wo = w.wo;
         a.q_bias = bias ? static_cast<const float *>(bias->data) : nullptr;
-        a.rope_mode = 1;
+        a.rope_mode = attn.rope_mode;
         a.cos = c + size_t(t) * rope_pairs;
         a.sin = s + size_t(t) * rope_pairs;
         a.k = static_cast<const _Float16 *>(k->data);
         a.v = static_cast<const _Float16 *>(v->data);
         a.mask = static_cast<const float *>(mask->data) + size_t(t) * history;
-        a.attention_scale = 1.0f / std::sqrt(float(g.dq));
+        a.attention_scale = attn.attention_scale;
         a.partial_y = out + size_t(t) * g.n;
         if (f.prefill(l.group, ith, &a, scratch) != 0) {
             GGML_ABORT("Fusion: generated prefill rejected invocation (check VLEN, ABI and worker placement)");
@@ -218,12 +224,14 @@ void reduce(ggml_tensor * dst, int ith, int nth, void *) {
 } // namespace
 #endif
 
-ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
+ggml_tensor * llm_graph_context::build_attn_fusion(
         const llama_model & model, const llama_layer & layer,
         ggml_tensor * x_norm, ggml_tensor * inp_pos,
-        llm_graph_input_attn_kv * inp, int il) const {
+        llm_graph_input_attn_kv * inp, ggml_tensor * rope_factors,
+        float kq_scale, int il) const {
 #if !defined(LLAMA_FUSION_DLOPEN) || !defined(__riscv)
-    (void) model; (void) layer; (void) x_norm; (void) inp_pos; (void) inp; (void) il;
+    (void) model; (void) layer; (void) x_norm; (void) inp_pos; (void) inp;
+    (void) rope_factors; (void) kq_scale; (void) il;
     return nullptr;
 #else
     const char * enabled = std::getenv("LLAMA_FUSION_PREFILL");
@@ -248,16 +256,28 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
             g.rope_dims != g.dq || g.rope_dims % 2 != 0) {
         return skip("unsupported projection or rotary dimensions");
     }
-    // Qwen2's existing graph uses uniform head dimensions. Do not silently
-    // accept a layer that disagrees with that graph's geometry in this stage.
+    // Both current architecture graphs use uniform head dimensions. Do not
+    // accept a layer that disagrees with the calling graph's geometry.
     if (g.n != n_embd || g.hn != n_head || g.hkv != n_head_kv || g.dq != n_embd_head_k ||
             g.dv != n_embd_head_v || g.rope_dims != n_rot) {
         return skip("layer geometry differs from the current graph geometry");
     }
     if (l.group < 0 || l.macro_tokens <= 0 || l.kcol <= 0 || l.workers.size() != size_t(f.worker_count) || !f.prefill ||
             l.rope_dims != g.rope_dims || l.q_norm) return skip("layer not covered by supported plan geometry");
-    if (cparams.training || !cparams.causal_attn || !cparams.flash_attn || ubatch.n_seqs_unq != 1 ||
-            rope_type != GGML_ROPE_TYPE_NEOX || ext_factor != 0.0f || attn_factor != 1.0f ||
+    // The calling architecture owns attention semantics. Phase 6C.B supports
+    // ordinary full-head RoPE; frequency-factor tensors are deferred to 6C.C.
+    if (rope_factors) return skip("RoPE frequency factors require Stage 6C.C");
+    int fusion_rope_mode;
+    switch (rope_type) {
+        case GGML_ROPE_TYPE_NEOX:   fusion_rope_mode = 1; break;
+        case GGML_ROPE_TYPE_NORMAL: fusion_rope_mode = 2; break;
+        default: return skip("unsupported RoPE pairing");
+    }
+    if ((arch != LLM_ARCH_QWEN2 && arch != LLM_ARCH_LLAMA) ||
+            hparams.use_kq_norm || hparams.is_swa(il) ||
+            !std::isfinite(kq_scale) || kq_scale <= 0.0f ||
+            cparams.training || !cparams.causal_attn || !cparams.flash_attn || ubatch.n_seqs_unq != 1 ||
+            ext_factor != 0.0f || attn_factor != 1.0f ||
             !std::isfinite(freq_base) || freq_base <= 0.0f || !std::isfinite(freq_scale) || freq_scale <= 0.0f ||
             hparams.f_max_alibi_bias != 0.0f || hparams.f_clamp_kqv > 0.0f || hparams.attn_soft_cap ||
             !loras->empty() || hdmd ||
@@ -266,7 +286,7 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
             layer.wq_s || layer.wk_s || layer.wv_s || layer.wo_s || layer.attn_q_norm || layer.attn_k_norm ||
             layer.wq->type != GGML_TYPE_Q4_0 || layer.wo->type != GGML_TYPE_Q4_0 ||
             (prec_policy && (!prec_policy->prec_acc.empty() || !prec_policy->prec_src1.empty()))) {
-        return skip("unsupported Qwen2 model, RoPE, precision policy or CPU configuration");
+        return skip("unsupported model attention, RoPE, precision policy or CPU configuration");
     }
     // Separate projections must match the validated geometry. In particular,
     // Wo consumes Hn * Dv, which need not equal the query width Hn * Dq.
@@ -308,7 +328,7 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
     auto * k_cur = build_lora_mm(layer.wk, x_norm);
     if (layer.wk_b) k_cur = ggml_add(ctx0, k_cur, layer.wk_b);
     k_cur = ggml_reshape_3d(ctx0, k_cur, g.dq, g.hkv, n_tokens);
-    k_cur = ggml_rope_ext(ctx0, k_cur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig,
+    k_cur = ggml_rope_ext(ctx0, k_cur, inp_pos, rope_factors, n_rot, rope_type, n_ctx_orig,
             freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     cb(k_cur, "fusion_Kcur", il);
     auto * v_cur = build_lora_mm(layer.wv, x_norm);
@@ -327,10 +347,11 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
     // With -fa on this is normally FP16; cast -inf exactly to FP32.
     if (mask->type != GGML_TYPE_F32) mask = ggml_cast(ctx0, mask, GGML_TYPE_F32);
     if (!ggml_is_contiguous(mask)) mask = ggml_cont(ctx0, mask);
+    void * attention_meta = graph_userdata(ctx0, attention_config{freq_base, freq_scale, g, kq_scale, fusion_rope_mode});
     ggml_tensor * prep_args[] = { x_norm, inp_pos };
     auto * prepared = ggml_custom_4d(ctx0, GGML_TYPE_I8,
             int64_t(n_tokens) * int64_t(g.prepared_bytes_per_token()), 1, 1, 1,
-            prep_args, 2, prepare, GGML_N_TASKS_MAX, graph_userdata(ctx0, rope_config{freq_base, freq_scale, g}));
+            prep_args, 2, prepare, GGML_N_TASKS_MAX, attention_meta);
     ggml_set_name(prepared, "fusion_prepared_x_rope");
     ggml_backend_sched_set_tensor_backend(sched, prepared, backend_cpu);
 
@@ -338,7 +359,7 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
     // reading a view of persistent K columns alone would not order the writes.
     ggml_tensor * args[] = { prepared, k_columns, v_cache, mask, layer.wq_b, k_store, v_store };
     auto * parts = ggml_custom_4d(ctx0, GGML_TYPE_F32, g.n, n_tokens, f.worker_count, 1,
-            args, 7, prefill, GGML_N_TASKS_MAX, graph_userdata(ctx0, dispatch_config{&f, &l, g}));
+            args, 7, prefill, GGML_N_TASKS_MAX, graph_userdata(ctx0, dispatch_config{&f, &l, attention_meta}));
     ggml_set_name(parts, "fusion_generated_partial_y");
     ggml_backend_sched_set_tensor_backend(sched, parts, backend_cpu);
     ggml_tensor * red_args[] = { parts };
