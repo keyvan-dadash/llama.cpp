@@ -19,6 +19,7 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
 
@@ -1149,6 +1150,15 @@ struct llm_graph_context {
     // When enabled, emits separate K/V cache writes and a custom Q->attn->W_O node.
     // The custom kernel is deliberately unimplemented in this first scaffolding patch.
     ggml_tensor * build_attn_rvv1024_qwen2(
+            const llama_layer & layer,
+                  ggml_tensor * x_norm,
+                  ggml_tensor * inp_pos,
+            llm_graph_input_attn_kv * inp,
+                          int il) const;
+
+    // Stage 6B.2: opt-in generated Qwen2 prefill; nullptr uses the normal path.
+    ggml_tensor * build_attn_fusion_qwen2(
+            const llama_model & model,
             const llama_layer & layer,
                   ggml_tensor * x_norm,
                   ggml_tensor * inp_pos,

@@ -162,6 +162,8 @@ std::unique_ptr<llama_fusion> llama_fusion::load(const std::string & dir,
             l.group = gi;
             l.macro_tokens = T;
             l.kcol = kcol;
+            l.rope_dims = geo.at("rope_dims").get<int>();
+            l.q_norm = geo.value("q_norm", false);
             const auto & entry = layer_index.at(std::to_string(il));
             const auto & blobs = entry.at("layouts");
             require(entry.at("layer_group") == gi && blobs.size() == specs.size(), "weight layer index mismatch");

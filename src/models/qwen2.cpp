@@ -115,8 +115,11 @@ llama_model_qwen2::graph::graph(const llama_model & model, const llm_graph_param
         // self-attention
         // A loaded Fusion package selects head-major K columns. The
         // handwritten kernel uses block-major columns and must not read them.
-        // Stage 6B.2 will insert the generated builder before this fallback.
-        if (ggml_tensor * rvv = model.fusion ? nullptr :
+        // The generated builder handles prefill only; loaded-package decode
+        // falls back to GGML and still updates the generated K columns.
+        if (ggml_tensor * generated = build_attn_fusion_qwen2(model, model.layers[il], cur, inp_pos, inp_attn, il)) {
+            cur = generated;
+        } else if (ggml_tensor * rvv = model.fusion ? nullptr :
                 build_attn_rvv1024_qwen2(model.layers[il], cur, inp_pos, inp_attn, il)) {
             cur = rvv;
         } else {

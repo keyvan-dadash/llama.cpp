@@ -22,6 +22,8 @@ struct llama_fusion {
         int group = -1; // absent from the plan: use GGML
         int macro_tokens = 0;
         int kcol = 0;
+        int rope_dims = 0;
+        bool q_norm = false;
         std::vector<worker> workers;
     };
 
