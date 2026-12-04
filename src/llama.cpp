@@ -367,12 +367,12 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {0, model_ptr.release()};
         }
 
-        // Stage 6A only: validate and retain a package. No graph dispatch yet.
+        // Stage 6A/6B.1: validate and retain a package. No generated attention dispatch yet.
         // Explicit opt-in failures are model-load errors, not silent fallback.
         if (const char * dir = std::getenv("LLAMA_FUSION_DIR"); dir && *dir) {
             model->fusion = llama_fusion::load(dir, *model, ml);
             const auto & f = *model->fusion;
-            LLAMA_LOG_INFO("%s: Fusion package loaded: %d groups, %d workers, VLEN=%d, %.2f MiB (loading only; graph unchanged)\n",
+            LLAMA_LOG_INFO("%s: Fusion package loaded: %d groups, %d workers, VLEN=%d, %.2f MiB (generated attention not dispatched)\n",
                     __func__, f.group_count, f.worker_count, f.vlen_bits, f.mapped_bytes / 1048576.0);
         }
 

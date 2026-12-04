@@ -113,9 +113,11 @@ llama_model_qwen2::graph::graph(const llama_model & model, const llm_graph_param
         cb(cur, "attn_norm", il);
 
         // self-attention
-        // The experimental builder is disabled unless LLAMA_RVV1024_GRAPH=1.
-        // It is a graph skeleton, NOT an executable fused kernel yet.
-        if (ggml_tensor * rvv = build_attn_rvv1024_qwen2(model.layers[il], cur, inp_pos, inp_attn, il)) {
+        // A loaded Fusion package selects head-major K columns. The
+        // handwritten kernel uses block-major columns and must not read them.
+        // Stage 6B.2 will insert the generated builder before this fallback.
+        if (ggml_tensor * rvv = model.fusion ? nullptr :
+                build_attn_rvv1024_qwen2(model.layers[il], cur, inp_pos, inp_attn, il)) {
             cur = rvv;
         } else {
             // Standard llama.cpp path (unchanged): QKV, RoPE, cache, attention, W_O.

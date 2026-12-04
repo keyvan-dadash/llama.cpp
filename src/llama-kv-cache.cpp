@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-fusion.h"
+#include "llama-fusion-kv.h"
 #include "llama-context.h"
 #include "rvv1024_fused.h"
 
@@ -165,6 +167,13 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // Stage 6B.1: only independent, single-sequence FP16 caches. In
+    // particular, keep the ordinary V cache non-transposed (FA enabled).
+    if (model.fusion && (other || reuse || n_seq_max != 1 || n_stream != 1 ||
+            is_mla || type_k != GGML_TYPE_F16 || type_v != GGML_TYPE_F16 || v_trans)) {
+        throw std::runtime_error("Fusion: requires independent single-sequence FP16 K/V with non-transposed V (-fa on)");
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -246,7 +255,25 @@ llama_kv_cache::llama_kv_cache(
         // defaults to enabled, while an explicit GRAPH=0 disables it.
         // Without this allocation, graph reservation aborts on get_k_columns().
         const bool graph_requested = !graph_env || strcmp(graph_env, "0") != 0;
-        if (graph_requested &&
+        const int64_t fusion_kcol = model.fusion && il < model.fusion->layers.size() &&
+                model.fusion->layers[il].group >= 0 ? model.fusion->layers[il].kcol : 0;
+        if (fusion_kcol > 0) {
+            const int64_t dq = hparams.n_embd_head_k(il);
+            const int64_t dv = hparams.n_embd_head_v(il);
+            const int64_t hkv = hparams.n_head_kv(il);
+            if (buft != ggml_backend_cpu_buffer_type() ||
+                    n_embd_k_gqa != dq*hkv || n_embd_v_gqa != dv*hkv) {
+                throw std::runtime_error("Fusion: requires contiguous CPU K/V rows");
+            }
+            const int64_t blocks = (kv_size + fusion_kcol - 1) / fusion_kcol;
+            // GGML dimensions are fastest-first. Physical order:
+            // [head][block][dimension][lane], exactly Fusion's K contract.
+            k_columns = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, fusion_kcol, dq, blocks, hkv);
+            ggml_format_name(k_columns, "cache_%sfusion_kcols_l%d", name_tag, il);
+            LLAMA_LOG_INFO("%s: Fusion K columns layer %u: KCOL=%lld, Dq=%lld, Hkv=%lld, blocks=%lld\n",
+                    __func__, il, (long long) fusion_kcol, (long long) dq,
+                    (long long) hkv, (long long) blocks);
+        } else if (!model.fusion && graph_requested &&
             type_k == GGML_TYPE_F16 && buft == ggml_backend_cpu_buffer_type() &&
             !other && n_stream == 1 &&
             hparams.n_embd_head_k(il) == 128 && hparams.n_head_kv(il) == 2) {
@@ -1263,6 +1290,11 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // K-shift changes the normal cache outside cpy_k(). Do not use stale
+    // Fusion columns: context shifts are outside the initial benchmark scope.
+    if (model.fusion) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1556,6 +1588,44 @@ static void rvv1024_k_columns_store_fn(ggml_tensor * dst, int ith, int nth, void
 
 }
 
+// Generated Fusion uses head-major columns, unlike the handwritten path.
+static void fusion_k_columns_store_fn(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    (void) nth;
+    (void) userdata;
+    if (ith != 0) return;
+
+    const ggml_tensor * src = dst->src[0];
+    const ggml_tensor * idxs = dst->src[1];
+    const ggml_tensor * cols = dst->src[2];   // [KCOL, Dq, blocks, Hkv]
+    const ggml_tensor * normal = dst->src[4]; // [Hkv*Dq, capacity, 1]
+    GGML_ASSERT(src && idxs && cols && normal && dst->src[3] &&
+                idxs->data && cols->data && normal->data);
+    GGML_ASSERT(cols->type == GGML_TYPE_F16 && ggml_is_contiguous(cols));
+    GGML_ASSERT(normal->type == GGML_TYPE_F16 && ggml_is_contiguous(normal) &&
+                normal->ne[2] == 1 && normal->ne[3] == 1);
+    const int64_t kcol = cols->ne[0], dq = cols->ne[1];
+    const int64_t blocks = cols->ne[2], hkv = cols->ne[3];
+    GGML_ASSERT(kcol > 0 && dq > 0 && hkv > 0 &&
+                blocks == (normal->ne[1] + kcol - 1) / kcol &&
+                normal->ne[0] == hkv*dq && src->ne[0] == normal->ne[0] &&
+                src->ne[2] == 1 && src->ne[3] == 1);
+    GGML_ASSERT(idxs->type == GGML_TYPE_I64 && idxs->ne[0] == src->ne[1] &&
+                idxs->nb[0] == sizeof(int64_t));
+
+    // The normal set_rows node has completed. Copy the exact stored FP16
+    // bits, using the real cache slot (not the prompt token position).
+    const auto * rows = static_cast<const uint16_t *>(normal->data);
+    auto * columns = static_cast<uint16_t *>(cols->data);
+    for (int64_t token = 0; token < src->ne[1]; ++token) {
+        int64_t slot;
+        memcpy(&slot, static_cast<const uint8_t *>(idxs->data) + token * idxs->nb[0], sizeof(slot));
+        GGML_ASSERT(slot >= 0 && slot < normal->ne[1]);
+        llama_fusion_pack_k_slot(columns, rows + size_t(slot)*hkv*dq,
+                size_t(slot), size_t(kcol), size_t(dq), size_t(hkv), size_t(blocks));
+    }
+    *static_cast<int32_t *>(dst->data) = 0;
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
@@ -1596,8 +1666,8 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     // Return this node so *all* graph builders keep it as a dependency.
     ggml_tensor * args[] = { k_cur, k_idxs, cols, normal_store, layers[ikv].k };
     ggml_tensor * col_store = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1,
-                                             args, 5, rvv1024_k_columns_store_fn, 1, nullptr);
-    ggml_set_name(col_store, "rvv1024_store_k_columns");
+            args, 5, model.fusion ? fusion_k_columns_store_fn : rvv1024_k_columns_store_fn, 1, nullptr);
+    ggml_set_name(col_store, model.fusion ? "fusion_store_k_columns" : "rvv1024_store_k_columns");
     return col_store;
 }
 
@@ -2395,6 +2465,11 @@ const slot_info_vec_t *   sinfos_in) {
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    // Experimental fresh-cache runs only. Reject before restoring any K rows.
+    if (model.fusion) {
+        throw std::runtime_error("Fusion: KV state restoration is not supported yet");
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]

@@ -167,8 +167,9 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
-    // Experimental RVV1024 producer-side K layout: [64 KV slots, 128 dimensions,
-    // 2 KV heads, ceil(kv_size/64) blocks]. NULL unless opted in at cache creation.
+    // Optional producer-side FP16 K columns (GGML dimensions, fastest first):
+    // handwritten [BK, Dq, Hkv, blocks]; Fusion [KCOL, Dq, blocks, Hkv].
+    // The loaded package selects the latter. Never mix the two consumers.
     ggml_tensor * get_k_columns(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;

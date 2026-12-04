@@ -108,7 +108,7 @@ std::unique_ptr<llama_fusion> llama_fusion::load(const std::string & dir,
         throw std::runtime_error(std::string("Fusion: dlopen: ") + dlerror());
     }
     const auto abi = symbol<int (*)()>(f->library, "fusion_abi_version");
-    require(abi() == 1, "kernel ABI version mismatch");
+    require(abi() == 2, "kernel ABI version mismatch (regenerate libfusion.so for ABI 2)");
     const auto library_id = symbol<const char * (*)()>(f->library, "fusion_layout_id")();
     require(library_id && id == library_id, "library and layout disagree");
     f->vlen_bits = symbol<int (*)()>(f->library, "fusion_vlen_bits")();
