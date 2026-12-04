@@ -1,4 +1,4 @@
-// Stage 6C.B: shared generated Qwen2 / Llama prefill adapter. No new thread pool,
+// Stage 6C.C: shared generated Qwen2 / Llama prefill adapter with RoPE factors. No new thread pool,
 // no generated decode, no TCM, and no attempt to enforce panel cache waves.
 #include "llama-graph.h"
 #include "llama-model.h"
@@ -45,6 +45,15 @@ struct attention_config {
     float attention_scale;
     int rope_mode; // Fusion ABI: 1 = split-half, 2 = interleaved
 };
+// Match GGML's contiguous FP32 frequency vector contract. A longer vector
+// is harmless: full-head RoPE reads exactly rope_dims / 2 entries.
+bool valid_rope_factors(const ggml_tensor * factors, const fusion_geometry & g) {
+    return !factors || (factors->type == GGML_TYPE_F32 &&
+            factors->ne[0] >= int64_t(g.rope_pairs()) && factors->ne[1] == 1 &&
+            factors->ne[2] == 1 && factors->ne[3] == 1 &&
+            factors->nb[0] == sizeof(float) && ggml_is_contiguous(factors));
+}
+
 struct dispatch_config {
     const llama_fusion * package;
     const llama_fusion::layer * layer;
@@ -69,6 +78,7 @@ void prepare(ggml_tensor * dst, int ith, int nth, void * userdata) {
     std::memcpy(&cfg, userdata, sizeof(cfg));
     const auto * x = dst->src[0];
     const auto * pos = dst->src[1];
+    const auto * factors = dst->src[2]; // optional, explicit graph dependency
     const auto & g = cfg.geometry;
     const size_t q8_blocks = g.q8_blocks(), rope_pairs = g.rope_pairs(), x_bytes = g.x_bytes();
     const int64_t nt = x->ne[1];
@@ -78,11 +88,22 @@ void prepare(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_ASSERT(pos->type == GGML_TYPE_I32 && pos->nb[0] == sizeof(int32_t));
     GGML_ASSERT(dst->type == GGML_TYPE_I8 && ggml_is_contiguous(dst) &&
                 size_t(dst->ne[0]) == size_t(nt) * g.prepared_bytes_per_token());
+    GGML_ASSERT(valid_rope_factors(factors, g));
+    GGML_ASSERT(!factors || factors->data);
+    const float * ff = factors ? static_cast<const float *>(factors->data) : nullptr;
+    // Values are only available reliably at execution time. Reject malformed
+    // model factors rather than allowing NaNs into the generated attention.
+    if (ff) {
+        for (size_t j = 0; j < rope_pairs; ++j) {
+            GGML_ASSERT(std::isfinite(ff[j]) && ff[j] > 0.0f);
+        }
+    }
     auto * base = static_cast<uint8_t *>(dst->data);
     auto * c = reinterpret_cast<float *>(base + size_t(nt) * x_bytes);
     auto * s = c + size_t(nt) * rope_pairs;
     // Same recurrence as ggml_rope_cache_init for plain NEOX or NORMAL RoPE with
-    // ext_factor=0, attn_factor=1, and no frequency-factor tensor.
+    // ext_factor=0, attn_factor=1. The factor divides theta BEFORE scaling,
+    // just as in GGML; it does not change the recurrence for the next pair.
     const float theta_scale = std::pow(cfg.base, -2.0f / float(g.rope_dims));
     for (int64_t t = ith; t < nt; t += nth) {
         const auto * row = reinterpret_cast<const float *>(
@@ -110,7 +131,7 @@ void prepare(ggml_tensor * dst, int ith, int nth, void * userdata) {
         std::memcpy(&p, static_cast<const uint8_t *>(pos->data) + t * pos->nb[0], sizeof(p));
         float theta = float(p);
         for (size_t j = 0; j < rope_pairs; ++j) {
-            const float angle = cfg.scale * theta;
+            const float angle = cfg.scale * (ff ? theta / ff[j] : theta);
             c[size_t(t) * rope_pairs + j] = std::cos(angle);
             s[size_t(t) * rope_pairs + j] = std::sin(angle);
             theta *= theta_scale;
@@ -264,9 +285,10 @@ ggml_tensor * llm_graph_context::build_attn_fusion(
     }
     if (l.group < 0 || l.macro_tokens <= 0 || l.kcol <= 0 || l.workers.size() != size_t(f.worker_count) || !f.prefill ||
             l.rope_dims != g.rope_dims || l.q_norm) return skip("layer not covered by supported plan geometry");
-    // The calling architecture owns attention semantics. Phase 6C.B supports
-    // ordinary full-head RoPE; frequency-factor tensors are deferred to 6C.C.
-    if (rope_factors) return skip("RoPE frequency factors require Stage 6C.C");
+    // The calling architecture owns attention semantics. Use its selected
+    // frequency vector for both Q preparation and GGML K RoPE. Unsupported
+    // layouts must fall back before constructing the cache stores.
+    if (!valid_rope_factors(rope_factors, g)) return skip("unsupported RoPE frequency-factor tensor");
     int fusion_rope_mode;
     switch (rope_type) {
         case GGML_ROPE_TYPE_NEOX:   fusion_rope_mode = 1; break;
@@ -348,10 +370,10 @@ ggml_tensor * llm_graph_context::build_attn_fusion(
     if (mask->type != GGML_TYPE_F32) mask = ggml_cast(ctx0, mask, GGML_TYPE_F32);
     if (!ggml_is_contiguous(mask)) mask = ggml_cont(ctx0, mask);
     void * attention_meta = graph_userdata(ctx0, attention_config{freq_base, freq_scale, g, kq_scale, fusion_rope_mode});
-    ggml_tensor * prep_args[] = { x_norm, inp_pos };
+    ggml_tensor * prep_args[] = { x_norm, inp_pos, rope_factors };
     auto * prepared = ggml_custom_4d(ctx0, GGML_TYPE_I8,
             int64_t(n_tokens) * int64_t(g.prepared_bytes_per_token()), 1, 1, 1,
-            prep_args, 2, prepare, GGML_N_TASKS_MAX, attention_meta);
+            prep_args, rope_factors ? 3 : 2, prepare, GGML_N_TASKS_MAX, attention_meta);
     ggml_set_name(prepared, "fusion_prepared_x_rope");
     ggml_backend_sched_set_tensor_backend(sched, prepared, backend_cpu);
 
