@@ -1,4 +1,4 @@
-// Stage 6B.2: minimal generated Qwen2 prefill adapter. No new thread pool,
+// Stage 6C.A: geometry-driven generated Qwen2 prefill adapter. No new thread pool,
 // no generated decode, no TCM, and no attempt to enforce panel cache waves.
 #include "llama-graph.h"
 #include "llama-model.h"
@@ -18,19 +18,33 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <sched.h>
 #include <vector>
 
 namespace {
-constexpr int N = 1536, H = 12, HKV = 2, D = 128, B = 32;
-constexpr int Q8_BLOCKS = N / B, ROPE_PAIRS = D / 2;
-constexpr int WORKERS = 4;
-constexpr size_t X_BYTES = Q8_BLOCKS * sizeof(FusionQ8);
-constexpr size_t CS_BYTES = ROPE_PAIRS * sizeof(float);
+constexpr int B = 32; // FusionQ8 / Q4_0 block size, not a model dimension
+constexpr int CORES_PER_CG = 4;
 
-struct rope_config { float base, scale; };
+// Model dimensions are runtime metadata on the host. The generated library
+// remains specialized for the matching, loader-validated layer geometry.
+struct fusion_geometry {
+    int64_t n, hn, hkv, dq, dv, rope_dims;
+
+    size_t q8_blocks() const { return size_t(n) / B; }
+    size_t rope_pairs() const { return size_t(rope_dims) / 2; }
+    size_t x_bytes() const { return q8_blocks() * sizeof(FusionQ8); }
+    size_t cs_bytes() const { return rope_pairs() * sizeof(float); }
+    size_t prepared_bytes_per_token() const { return x_bytes() + 2 * cs_bytes(); }
+};
+
+struct rope_config {
+    float base, scale;
+    fusion_geometry geometry;
+};
 struct dispatch_config {
     const llama_fusion * package;
     const llama_fusion::layer * layer;
+    fusion_geometry geometry;
 };
 
 // Keep the userdata in graph metadata, just like the handwritten scaffold.
@@ -51,22 +65,25 @@ void prepare(ggml_tensor * dst, int ith, int nth, void * userdata) {
     std::memcpy(&cfg, userdata, sizeof(cfg));
     const auto * x = dst->src[0];
     const auto * pos = dst->src[1];
+    const auto & g = cfg.geometry;
+    const size_t q8_blocks = g.q8_blocks(), rope_pairs = g.rope_pairs(), x_bytes = g.x_bytes();
     const int64_t nt = x->ne[1];
+    GGML_ASSERT(x->ne[0] == g.n && pos->ne[0] == nt);
     GGML_ASSERT(x->data && pos->data && dst->data && nth > 0);
     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
     GGML_ASSERT(pos->type == GGML_TYPE_I32 && pos->nb[0] == sizeof(int32_t));
     GGML_ASSERT(dst->type == GGML_TYPE_I8 && ggml_is_contiguous(dst) &&
-                size_t(dst->ne[0]) == size_t(nt) * (X_BYTES + 2 * CS_BYTES));
+                size_t(dst->ne[0]) == size_t(nt) * g.prepared_bytes_per_token());
     auto * base = static_cast<uint8_t *>(dst->data);
-    auto * c = reinterpret_cast<float *>(base + size_t(nt) * X_BYTES);
-    auto * s = c + size_t(nt) * ROPE_PAIRS;
+    auto * c = reinterpret_cast<float *>(base + size_t(nt) * x_bytes);
+    auto * s = c + size_t(nt) * rope_pairs;
     // Same recurrence as ggml_rope_cache_init for plain NEOX RoPE with
     // ext_factor=0, attn_factor=1, and no frequency-factor tensor.
-    const float theta_scale = std::pow(cfg.base, -2.0f / D);
+    const float theta_scale = std::pow(cfg.base, -2.0f / float(g.rope_dims));
     for (int64_t t = ith; t < nt; t += nth) {
         const auto * row = reinterpret_cast<const float *>(
             static_cast<const uint8_t *>(x->data) + t * x->nb[1]);
-        for (int b = 0; b < Q8_BLOCKS; ++b) {
+        for (size_t b = 0; b < q8_blocks; ++b) {
             FusionQ8 q{};
             const float * values = row + b * B;
             float amax = 0.0f;
@@ -83,21 +100,21 @@ void prepare(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 const float v = std::nearbyint(values[j] * inv);
                 q.qs[j] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, v)));
             }
-            std::memcpy(base + size_t(t) * X_BYTES + b * sizeof(q), &q, sizeof(q));
+            std::memcpy(base + size_t(t) * x_bytes + b * sizeof(q), &q, sizeof(q));
         }
         int32_t p;
         std::memcpy(&p, static_cast<const uint8_t *>(pos->data) + t * pos->nb[0], sizeof(p));
         float theta = float(p);
-        for (int j = 0; j < ROPE_PAIRS; ++j) {
+        for (size_t j = 0; j < rope_pairs; ++j) {
             const float angle = cfg.scale * theta;
-            c[t * ROPE_PAIRS + j] = std::cos(angle);
-            s[t * ROPE_PAIRS + j] = std::sin(angle);
+            c[size_t(t) * rope_pairs + j] = std::cos(angle);
+            s[size_t(t) * rope_pairs + j] = std::sin(angle);
             theta *= theta_scale;
         }
     }
 }
 
-// Four logical workers, one per GGML thread in the single-CG experiment.
+// One logical worker per GGML thread, across one or two computing groups.
 // Each thread traverses ALL macro-tiles for its own worker, using a single
 // scratch allocation for the whole callback. The next graph node provides
 // the barrier before any partial-Y reduction.
@@ -106,8 +123,10 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
     std::memcpy(&cfg, userdata, sizeof(cfg));
     const auto & f = *cfg.package;
     const auto & l = *cfg.layer;
+    const auto & g = cfg.geometry;
+    const size_t q8_blocks = g.q8_blocks(), rope_pairs = g.rope_pairs(), x_bytes = g.x_bytes();
     if (nth != f.worker_count || ith < 0 || ith >= nth) {
-        GGML_ABORT("Fusion: generated prefill needs exactly four GGML threads (-t 4 -tb 4)");
+        GGML_ABORT("Fusion: generated prefill needs exactly the package worker count in GGML threads");
     }
     const auto * prepared = parts->src[0];
     const auto * k = parts->src[1];
@@ -118,27 +137,27 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
     GGML_ASSERT(prepared->data && k->data && v->data && mask->data && parts->data);
     GGML_ASSERT(ggml_is_contiguous(prepared) && ggml_is_contiguous(parts) &&
                 ggml_is_contiguous(k) && ggml_is_contiguous(mask));
-    GGML_ASSERT(parts->type == GGML_TYPE_F32 && parts->ne[0] == N && parts->ne[2] == nth);
+    GGML_ASSERT(parts->type == GGML_TYPE_F32 && parts->ne[0] == g.n && parts->ne[2] == nth && parts->ne[3] == 1);
     const int64_t nt = parts->ne[1];
     const int64_t history = mask->ne[0];
     // V is a view of visible slots, not the full allocation. Its stream
     // stride retains the true allocated capacity even when ne[3] == 1.
-    GGML_ASSERT(v->type == GGML_TYPE_F16 && v->ne[0] == D && v->ne[1] == HKV &&
+    GGML_ASSERT(v->type == GGML_TYPE_F16 && v->ne[0] == g.dv && v->ne[1] == g.hkv &&
                 v->ne[2] == history && v->ne[3] == 1 && v->nb[0] == sizeof(uint16_t) &&
-                v->nb[1] == D * sizeof(uint16_t) && v->nb[2] == HKV * D * sizeof(uint16_t) &&
+                v->nb[1] == size_t(g.dv) * sizeof(uint16_t) && v->nb[2] == size_t(g.hkv) * g.dv * sizeof(uint16_t) &&
                 v->nb[3] % v->nb[2] == 0);
     const size_t capacity = v->nb[3] / v->nb[2];
     GGML_ASSERT(capacity <= size_t(std::numeric_limits<int>::max()) && history > 0 &&
                 uint64_t(history) <= capacity && k->type == GGML_TYPE_F16 &&
-                k->ne[0] == l.kcol && k->ne[1] == D && k->ne[3] == HKV &&
+                k->ne[0] == l.kcol && k->ne[1] == g.dq && k->ne[3] == g.hkv &&
                 size_t(k->ne[2]) == (capacity + l.kcol - 1) / l.kcol);
     GGML_ASSERT(mask->type == GGML_TYPE_F32 && mask->ne[1] == nt && mask->ne[2] == 1 && mask->ne[3] == 1);
-    GGML_ASSERT(!bias || (bias->data && bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == H * D));
-    GGML_ASSERT(size_t(prepared->ne[0]) == size_t(nt) * (X_BYTES + 2 * CS_BYTES));
+    GGML_ASSERT(!bias || (bias->data && bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == g.hn * g.dq));
+    GGML_ASSERT(size_t(prepared->ne[0]) == size_t(nt) * g.prepared_bytes_per_token());
     const auto * bytes = static_cast<const uint8_t *>(prepared->data);
     const auto * x = reinterpret_cast<const FusionQ8 *>(bytes);
-    const auto * c = reinterpret_cast<const float *>(bytes + size_t(nt) * X_BYTES);
-    const auto * s = c + size_t(nt) * ROPE_PAIRS;
+    const auto * c = reinterpret_cast<const float *>(bytes + size_t(nt) * x_bytes);
+    const auto * s = c + size_t(nt) * rope_pairs;
     auto * out = reinterpret_cast<float *>(static_cast<uint8_t *>(parts->data) + size_t(ith) * parts->nb[2]);
     const auto & w = l.workers.at(ith);
     // Ordinary host memory, private and 64-byte aligned. No scratch tensor
@@ -151,34 +170,40 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
         a.ntokens = int(std::min<int64_t>(l.macro_tokens, nt - t));
         a.history = int(history);
         a.kv_capacity = int(capacity);
-        a.x = x + size_t(t) * Q8_BLOCKS;
+        a.x = x + size_t(t) * q8_blocks;
         a.wq = w.wq;
         a.wo = w.wo;
         a.q_bias = bias ? static_cast<const float *>(bias->data) : nullptr;
         a.rope_mode = 1;
-        a.cos = c + size_t(t) * ROPE_PAIRS;
-        a.sin = s + size_t(t) * ROPE_PAIRS;
+        a.cos = c + size_t(t) * rope_pairs;
+        a.sin = s + size_t(t) * rope_pairs;
         a.k = static_cast<const _Float16 *>(k->data);
         a.v = static_cast<const _Float16 *>(v->data);
         a.mask = static_cast<const float *>(mask->data) + size_t(t) * history;
-        a.attention_scale = 1.0f / std::sqrt(float(D));
-        a.partial_y = out + size_t(t) * N;
+        a.attention_scale = 1.0f / std::sqrt(float(g.dq));
+        a.partial_y = out + size_t(t) * g.n;
         if (f.prefill(l.group, ith, &a, scratch) != 0) {
             GGML_ABORT("Fusion: generated prefill rejected invocation (check VLEN, ABI and worker placement)");
         }
     }
-    // Proof of real dispatch, not just package loading or graph reservation.
-    static std::atomic<bool> reported{false};
-    if (ith == 0 && nt > l.macro_tokens && !reported.exchange(true)) {
-        LLAMA_LOG_INFO("Fusion: generated prefill executed worker 0 (workers=%d, T=%d, tokens=%lld, history=%lld, capacity=%zu)\n",
-                nth, l.macro_tokens, (long long) nt, (long long) history, capacity);
+    // Report each worker once after an actual multi-tile prefill. The CPU
+    // is an observation, not an affinity guarantee: use strict CPU masks.
+    static std::atomic<unsigned> reported{0};
+    const unsigned bit = 1u << ith; // the graph admits only 4 or 8 workers
+    if (nt > l.macro_tokens && !(reported.load(std::memory_order_relaxed) & bit) &&
+            !(reported.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+        LLAMA_LOG_INFO("Fusion: generated prefill executed worker %d (cpu=%d, workers=%d, T=%d, tokens=%lld, history=%lld, capacity=%zu)\n",
+                ith, sched_getcpu(), nth, l.macro_tokens, (long long) nt, (long long) history, capacity);
     }
 }
 
 void reduce(ggml_tensor * dst, int ith, int nth, void *) {
     const auto * parts = dst->src[0];
     GGML_ASSERT(parts->data && dst->data && ggml_is_contiguous(parts) && ggml_is_contiguous(dst));
-    GGML_ASSERT(parts->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && parts->ne[2] == WORKERS);
+    const int64_t workers = parts->ne[2];
+    GGML_ASSERT(parts->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                (workers == CORES_PER_CG || workers == 2 * CORES_PER_CG) &&
+                parts->ne[0] == dst->ne[0] && parts->ne[1] == dst->ne[1] && parts->ne[3] == 1);
     const int64_t count = dst->ne[0] * dst->ne[1];
     const float * p = static_cast<const float *>(parts->data);
     float * y = static_cast<float *>(dst->data);
@@ -186,7 +211,7 @@ void reduce(ggml_tensor * dst, int ith, int nth, void *) {
     const int64_t begin = count * ith / nth, end = count * (ith + 1) / nth;
     for (int64_t i = begin; i < end; ++i) {
         float sum = 0.0f;
-        for (int w = 0; w < WORKERS; ++w) sum += p[int64_t(w) * count + i];
+        for (int64_t w = 0; w < workers; ++w) sum += p[int64_t(w) * count + i];
         y[i] = sum;
     }
 }
@@ -209,14 +234,29 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
         if (il == 0) LLAMA_LOG_WARN("Fusion: generated prefill not selected: %s; using GGML\n", why);
         return nullptr;
     };
-    if (f.vlen_bits != 1024 || f.computing_groups != 1 || f.cores_per_cg != WORKERS ||
-            f.worker_count != WORKERS || cparams.n_threads != WORKERS || cparams.n_threads_batch != WORKERS) {
-        return skip("requires single-CG, four-worker VLEN1024 package and -t 4 -tb 4");
+    if (f.vlen_bits != 1024 || (f.computing_groups != 1 && f.computing_groups != 2) ||
+            f.cores_per_cg != CORES_PER_CG || f.worker_count != f.computing_groups * CORES_PER_CG ||
+            cparams.n_threads != f.worker_count || cparams.n_threads_batch != f.worker_count) {
+        return skip("requires one or two four-core CGs, VLEN1024 and thread counts matching the package");
     }
-    if (l.group < 0 || l.macro_tokens <= 0 || l.kcol <= 0 || l.workers.size() != WORKERS || !f.prefill ||
-            l.rope_dims != D || l.q_norm) return skip("layer not covered by supported plan geometry");
-    if (n_embd != N || n_head != H || n_head_kv != HKV || n_embd_head_k != D || n_embd_head_v != D || n_rot != D ||
-            cparams.training || !cparams.causal_attn || !cparams.flash_attn || ubatch.n_seqs_unq != 1 ||
+    // The loader has already checked N/Hn/Hkv/Dq/Dv against hparams for this
+    // exact layer. Use those same per-layer values, not the Qwen2 test shape.
+    const fusion_geometry g{hparams.n_embd, hparams.n_head(il), hparams.n_head_kv(il),
+                            hparams.n_embd_head_k(il), hparams.n_embd_head_v(il), hparams.n_rot(il)};
+    if (g.n <= 0 || g.n % B != 0 || g.hn <= 0 || g.hkv <= 0 || g.hn % g.hkv != 0 ||
+            g.dq <= 0 || g.dv <= 0 || (g.hn * g.dv) % B != 0 ||
+            g.rope_dims != g.dq || g.rope_dims % 2 != 0) {
+        return skip("unsupported projection or rotary dimensions");
+    }
+    // Qwen2's existing graph uses uniform head dimensions. Do not silently
+    // accept a layer that disagrees with that graph's geometry in this stage.
+    if (g.n != n_embd || g.hn != n_head || g.hkv != n_head_kv || g.dq != n_embd_head_k ||
+            g.dv != n_embd_head_v || g.rope_dims != n_rot) {
+        return skip("layer geometry differs from the current graph geometry");
+    }
+    if (l.group < 0 || l.macro_tokens <= 0 || l.kcol <= 0 || l.workers.size() != size_t(f.worker_count) || !f.prefill ||
+            l.rope_dims != g.rope_dims || l.q_norm) return skip("layer not covered by supported plan geometry");
+    if (cparams.training || !cparams.causal_attn || !cparams.flash_attn || ubatch.n_seqs_unq != 1 ||
             rope_type != GGML_ROPE_TYPE_NEOX || ext_factor != 0.0f || attn_factor != 1.0f ||
             !std::isfinite(freq_base) || freq_base <= 0.0f || !std::isfinite(freq_scale) || freq_scale <= 0.0f ||
             hparams.f_max_alibi_bias != 0.0f || hparams.f_clamp_kqv > 0.0f || hparams.attn_soft_cap ||
@@ -228,10 +268,18 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
             (prec_policy && (!prec_policy->prec_acc.empty() || !prec_policy->prec_src1.empty()))) {
         return skip("unsupported Qwen2 model, RoPE, precision policy or CPU configuration");
     }
-    if (!x_norm || x_norm->type != GGML_TYPE_F32 || x_norm->ne[0] != N || x_norm->ne[1] != n_tokens ||
+    // Separate projections must match the validated geometry. In particular,
+    // Wo consumes Hn * Dv, which need not equal the query width Hn * Dq.
+    if (layer.wq->ne[0] != g.n || layer.wq->ne[1] != g.hn * g.dq ||
+            layer.wk->ne[0] != g.n || layer.wk->ne[1] != g.hkv * g.dq ||
+            layer.wv->ne[0] != g.n || layer.wv->ne[1] != g.hkv * g.dv ||
+            layer.wo->ne[0] != g.hn * g.dv || layer.wo->ne[1] != g.n) {
+        return skip("projection tensor shape disagrees with layer geometry");
+    }
+    if (!x_norm || x_norm->type != GGML_TYPE_F32 || x_norm->ne[0] != g.n || x_norm->ne[1] != n_tokens ||
             x_norm->ne[2] != 1 || x_norm->ne[3] != 1 || x_norm->nb[0] != sizeof(float) ||
             !inp_pos || inp_pos->type != GGML_TYPE_I32 || inp_pos->ne[0] != n_tokens || inp_pos->nb[0] != sizeof(int32_t) ||
-            (layer.wq_b && (layer.wq_b->type != GGML_TYPE_F32 || !ggml_is_contiguous(layer.wq_b) || ggml_nelements(layer.wq_b) != H * D)) ||
+            (layer.wq_b && (layer.wq_b->type != GGML_TYPE_F32 || !ggml_is_contiguous(layer.wq_b) || ggml_nelements(layer.wq_b) != g.hn * g.dq)) ||
             !inp || !inp->mctx || !inp->self_attn_mask.raw || inp->self_attn_mask.rows ||
             inp->mctx->type_k() != GGML_TYPE_F16 || inp->mctx->type_v() != GGML_TYPE_F16 ||
             (il < (int) inp->self_k_rot.size() && inp->self_k_rot[il]) ||
@@ -241,16 +289,16 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
     auto * mask = inp->self_attn_mask.raw;
     auto * k_columns = inp->mctx->get_k_columns(il);
     if (!k_columns || k_columns->type != GGML_TYPE_F16 || k_columns->ne[0] != l.kcol ||
-            k_columns->ne[1] != D || k_columns->ne[3] != HKV || !ggml_is_contiguous(k_columns) ||
+            k_columns->ne[1] != g.dq || k_columns->ne[3] != g.hkv || !ggml_is_contiguous(k_columns) ||
             (mask->type != GGML_TYPE_F32 && mask->type != GGML_TYPE_F16) ||
             mask->ne[0] != inp->mctx->get_n_kv() || mask->ne[0] <= 0 ||
             mask->ne[1] != n_tokens || mask->ne[2] != 1 || mask->ne[3] != 1) {
         return skip("missing K columns or incompatible raw mask");
     }
     auto * v_cache = inp->mctx->get_v(ctx0, il);
-    if (v_cache->type != GGML_TYPE_F16 || v_cache->ne[0] != D || v_cache->ne[1] != HKV ||
+    if (v_cache->type != GGML_TYPE_F16 || v_cache->ne[0] != g.dv || v_cache->ne[1] != g.hkv ||
             v_cache->ne[2] != mask->ne[0] || v_cache->ne[3] != 1 || v_cache->nb[0] != sizeof(uint16_t) ||
-            v_cache->nb[1] != D * sizeof(uint16_t) || v_cache->nb[2] != HKV * D * sizeof(uint16_t) ||
+            v_cache->nb[1] != size_t(g.dv) * sizeof(uint16_t) || v_cache->nb[2] != size_t(g.hkv) * g.dv * sizeof(uint16_t) ||
             v_cache->nb[3] % v_cache->nb[2] != 0 || size_t(v_cache->ne[2]) > v_cache->nb[3] / v_cache->nb[2] ||
             size_t(k_columns->ne[2]) != (v_cache->nb[3] / v_cache->nb[2] + l.kcol - 1) / l.kcol) {
         return skip("incompatible V stride or K capacity");
@@ -259,13 +307,13 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
     // Ordinary K/V projection, bias, K RoPE, and actual cache-slot writes.
     auto * k_cur = build_lora_mm(layer.wk, x_norm);
     if (layer.wk_b) k_cur = ggml_add(ctx0, k_cur, layer.wk_b);
-    k_cur = ggml_reshape_3d(ctx0, k_cur, D, HKV, n_tokens);
+    k_cur = ggml_reshape_3d(ctx0, k_cur, g.dq, g.hkv, n_tokens);
     k_cur = ggml_rope_ext(ctx0, k_cur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig,
             freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     cb(k_cur, "fusion_Kcur", il);
     auto * v_cur = build_lora_mm(layer.wv, x_norm);
     if (layer.wv_b) v_cur = ggml_add(ctx0, v_cur, layer.wv_b);
-    v_cur = ggml_reshape_3d(ctx0, v_cur, D, HKV, n_tokens);
+    v_cur = ggml_reshape_3d(ctx0, v_cur, g.dv, g.hkv, n_tokens);
     cb(v_cur, "fusion_Vcur", il);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
@@ -281,20 +329,20 @@ ggml_tensor * llm_graph_context::build_attn_fusion_qwen2(
     if (!ggml_is_contiguous(mask)) mask = ggml_cont(ctx0, mask);
     ggml_tensor * prep_args[] = { x_norm, inp_pos };
     auto * prepared = ggml_custom_4d(ctx0, GGML_TYPE_I8,
-            int64_t(n_tokens) * (X_BYTES + 2 * CS_BYTES), 1, 1, 1,
-            prep_args, 2, prepare, GGML_N_TASKS_MAX, graph_userdata(ctx0, rope_config{freq_base, freq_scale}));
+            int64_t(n_tokens) * int64_t(g.prepared_bytes_per_token()), 1, 1, 1,
+            prep_args, 2, prepare, GGML_N_TASKS_MAX, graph_userdata(ctx0, rope_config{freq_base, freq_scale, g}));
     ggml_set_name(prepared, "fusion_prepared_x_rope");
     ggml_backend_sched_set_tensor_backend(sched, prepared, backend_cpu);
 
     // Seven explicit graph inputs include the two producers. In particular,
     // reading a view of persistent K columns alone would not order the writes.
     ggml_tensor * args[] = { prepared, k_columns, v_cache, mask, layer.wq_b, k_store, v_store };
-    auto * parts = ggml_custom_4d(ctx0, GGML_TYPE_F32, N, n_tokens, WORKERS, 1,
-            args, 7, prefill, GGML_N_TASKS_MAX, graph_userdata(ctx0, dispatch_config{&f, &l}));
+    auto * parts = ggml_custom_4d(ctx0, GGML_TYPE_F32, g.n, n_tokens, f.worker_count, 1,
+            args, 7, prefill, GGML_N_TASKS_MAX, graph_userdata(ctx0, dispatch_config{&f, &l, g}));
     ggml_set_name(parts, "fusion_generated_partial_y");
     ggml_backend_sched_set_tensor_backend(sched, parts, backend_cpu);
     ggml_tensor * red_args[] = { parts };
-    auto * y = ggml_custom_4d(ctx0, GGML_TYPE_F32, N, n_tokens, 1, 1,
+    auto * y = ggml_custom_4d(ctx0, GGML_TYPE_F32, g.n, n_tokens, 1, 1,
             red_args, 1, reduce, GGML_N_TASKS_MAX, nullptr);
     ggml_set_name(y, "fusion_generated_reduce");
     ggml_backend_sched_set_tensor_backend(sched, y, backend_cpu);
