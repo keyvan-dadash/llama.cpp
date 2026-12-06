@@ -3,7 +3,7 @@
 #include "llama-graph.h"
 #include "llama-model.h"
 
-#if defined(LLAMA_FUSION_DLOPEN) && defined(__riscv)
+#if defined(LLAMA_FUSION_DLOPEN) && defined(__riscv) && defined(LLAMA_FUSION_RVV_REDUCE)
 #include "llama-fusion.h"
 #include "llama-fusion-abi.h"
 #include "llama-fusion-profile.h"
@@ -22,9 +22,7 @@
 #include <sched.h>
 #include <vector>
 
-#ifdef LLAMA_FUSION_RVV_REDUCE
 void llama_fusion_reduce_rvv(const float * const * src, int active, float * dst, int64_t n);
-#endif
 
 namespace {
 constexpr int B = 32; // FusionQ8 / Q4_0 block size, not a model dimension
@@ -260,56 +258,32 @@ void reduce(ggml_tensor * dst, int ith, int nth, void * userdata) {
     float * y = static_cast<float *>(dst->data);
     // Partition the output, not the summands, to avoid atomic additions.
     const int64_t begin = count * ith / nth, end = count * (ith + 1) / nth;
-#ifdef LLAMA_FUSION_RVV_REDUCE
-    // Optional old reduction for A/B testing; not a new execution schedule.
-    static const bool scalar = [] {
-        const char * mode = std::getenv("LLAMA_FUSION_REDUCE");
-        return mode && std::strcmp(mode, "scalar") == 0;
-    }();
-    if (!scalar) {
-        const llama_fusion::layer * l;
-        std::memcpy(&l, userdata, sizeof(l));
-        GGML_ASSERT(l && l->macro_tokens > 0 && l->workers.size() == size_t(workers));
-        GGML_ASSERT(l->reduce_masks.empty() || l->reduce_masks.size() == size_t(l->macro_tokens));
-        const int64_t width = dst->ne[0];
-        const unsigned all = (1u << workers) - 1u;
-        const auto mask_at = [&](int64_t t) -> unsigned {
-            return l->reduce_masks.empty() ? all : l->reduce_masks[t % l->macro_tokens];
-        };
-        // The producer repeats the same ownership on each macro-tile,
-        // truncating the final tile. Coalesce consecutive rows with the
-        // same mask; retain disjoint output ranges even at thread tails.
-        for (int64_t i = begin; i < end;) {
-            const unsigned mask = mask_at(i / width);
-            GGML_ASSERT(mask && (mask & ~all) == 0);
-            int64_t stop = std::min(end, (i / width + 1) * width);
-            while (stop < end && mask_at(stop / width) == mask) {
-                stop = std::min(end, stop + width);
-            }
-            const float * src[2 * CORES_PER_CG];
-            int active = 0;
-            for (int w = 0; w < workers; ++w) {
-                if (mask & (1u << w)) src[active++] = p + int64_t(w) * count + i;
-            }
-            llama_fusion_reduce_rvv(src, active, y + i, stop - i);
-            i = stop;
+    const llama_fusion::layer * l;
+    std::memcpy(&l, userdata, sizeof(l));
+    GGML_ASSERT(l && l->macro_tokens > 0 && l->workers.size() == size_t(workers));
+    GGML_ASSERT(l->reduce_masks.empty() || l->reduce_masks.size() == size_t(l->macro_tokens));
+    const int64_t width = dst->ne[0];
+    const unsigned all = (1u << workers) - 1u;
+    const auto mask_at = [&](int64_t t) -> unsigned {
+        return l->reduce_masks.empty() ? all : l->reduce_masks[t % l->macro_tokens];
+    };
+    // The producer repeats the same ownership on each macro-tile,
+    // truncating the final tile. Coalesce consecutive rows with the
+    // same mask; retain disjoint output ranges even at thread tails.
+    for (int64_t i = begin; i < end;) {
+        const unsigned mask = mask_at(i / width);
+        GGML_ASSERT(mask && (mask & ~all) == 0);
+        int64_t stop = std::min(end, (i / width + 1) * width);
+        while (stop < end && mask_at(stop / width) == mask) {
+            stop = std::min(end, stop + width);
         }
-        return;
-    }
-#else
-    (void) userdata;
-    static const bool require_rvv = [] {
-        const char * mode = std::getenv("LLAMA_FUSION_REDUCE");
-        return mode && std::strcmp(mode, "rvv") == 0;
-    }();
-    if (require_rvv) {
-        GGML_ABORT("Fusion: RVV reduction unavailable (build with GGML_RVV=ON on riscv64)");
-    }
-#endif
-    for (int64_t i = begin; i < end; ++i) {
-        float sum = 0.0f;
-        for (int64_t w = 0; w < workers; ++w) sum += p[int64_t(w) * count + i];
-        y[i] = sum;
+        const float * src[2 * CORES_PER_CG];
+        int active = 0;
+        for (int w = 0; w < workers; ++w) {
+            if (mask & (1u << w)) src[active++] = p + int64_t(w) * count + i;
+        }
+        llama_fusion_reduce_rvv(src, active, y + i, stop - i);
+        i = stop;
     }
 }
 } // namespace
@@ -320,7 +294,7 @@ ggml_tensor * llm_graph_context::build_attn_fusion(
         ggml_tensor * x_norm, ggml_tensor * inp_pos,
         llm_graph_input_attn_kv * inp, ggml_tensor * rope_factors,
         float kq_scale, int il) const {
-#if !defined(LLAMA_FUSION_DLOPEN) || !defined(__riscv)
+#if !defined(LLAMA_FUSION_DLOPEN) || !defined(__riscv) || !defined(LLAMA_FUSION_RVV_REDUCE)
     (void) model; (void) layer; (void) x_norm; (void) inp_pos; (void) inp;
     (void) rope_factors; (void) kq_scale; (void) il;
     return nullptr;
