@@ -84,6 +84,15 @@ if (LLAMA_FUSION)
     endif()
     target_compile_definitions(llama PRIVATE LLAMA_FUSION_DLOPEN)
     target_link_libraries(llama PRIVATE vendor::nlohmann vendor::hash ${CMAKE_DL_LIBS})
+    # GGML's private ARCH_FLAGS do not propagate to llama. Compile only the
+    # reducer with RVV, leaving the rest of the graph adapter unchanged.
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" AND GGML_RVV AND NOT GGML_XTHEADVECTOR)
+        target_sources(llama PRIVATE llama-fusion-reduce-rvv.cpp)
+        target_compile_definitions(llama PRIVATE LLAMA_FUSION_RVV_REDUCE)
+        set_source_files_properties(llama-fusion-reduce-rvv.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=rv64gcv;-mabi=lp64d"
+            SKIP_UNITY_BUILD_INCLUSION ON)
+    endif()
 endif()
 
 if (BUILD_SHARED_LIBS)

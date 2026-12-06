@@ -25,6 +25,9 @@ struct llama_fusion {
         int rope_dims = 0;
         bool q_norm = false;
         std::vector<worker> workers;
+        // One active-worker bitmask per macro token. Empty for old layouts
+        // without ownership metadata, or topologies beyond eight workers.
+        std::vector<unsigned char> reduce_masks;
     };
 
     using prefill_fn = int (*)(int, int, const FusionArgs *, void *);

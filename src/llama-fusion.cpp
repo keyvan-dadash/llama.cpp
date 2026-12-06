@@ -190,6 +190,13 @@ std::unique_ptr<llama_fusion> llama_fusion::load(const std::string & dir,
                 pointers.emplace(name, base + off);
                 next = off + bytes;
             }
+            // The library/layout ID check above binds these rectangles to the
+            // actual generated schedule. A worker contributes to a token iff
+            // at least one of its token/head rectangles contains that token.
+            // Old ABI2 packages without units retain the all-worker reduction.
+            if (f->worker_count <= 8) {
+                l.reduce_masks.assign(T, 0);
+            }
             for (int wi = 0; wi < f->worker_count; ++wi) {
                 const auto & w = workers.at(wi);
                 worker row;
@@ -202,8 +209,28 @@ std::unique_ptr<llama_fusion> llama_fusion::load(const std::string & dir,
                     require(specs.at(q).at("kind") == "q" && specs.at(wo).at("kind") == "wo", "worker projection mismatch");
                     row.wq = pointers.at(q);
                     row.wo = pointers.at(wo);
+                    if (!l.reduce_masks.empty()) {
+                        if (!w.contains("units")) {
+                            l.reduce_masks.clear();
+                        } else {
+                            const auto & units = w.at("units");
+                            require(units.is_array() && !units.empty(), "active worker has no work rectangles");
+                            for (const auto & tile : units) {
+                                const int64_t first = tile.at("token_start").get<int64_t>();
+                                const int64_t count = tile.at("token_count").get<int64_t>();
+                                require(first >= 0 && first < T && count > 0 && count <= T - first,
+                                        "invalid reduction token range");
+                                for (int64_t t = first; t < first + count; ++t) {
+                                    l.reduce_masks[t] |= static_cast<unsigned char>(1u << wi);
+                                }
+                            }
+                        }
+                    }
                 }
                 l.workers.push_back(row);
+            }
+            for (const auto mask : l.reduce_masks) {
+                require(mask != 0, "macro token has no contributing worker");
             }
             ++loaded;
         }
