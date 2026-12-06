@@ -7,12 +7,14 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "fa-schedule.h"
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 // ggml_compute_forward_dup
 
@@ -9377,6 +9379,152 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     }
 }
 
+// Standalone FA experiment: identical static ownership, FP32 packing,
+// GEMMs and online-softmax arithmetic for both schedules. Only the order of
+// query tiles vs history tiles and consequent packing reuse differ.
+static void ggml_compute_forward_flash_attn_ext_schedule(
+        const ggml_compute_params * params, ggml_tensor * dst, bool history) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * v = dst->src[2];
+    const auto * mask = dst->src[3];
+    const auto * rows = dst->src[5];
+    const int64_t T = q->ne[1], H = q->ne[2], G = k->ne[2];
+    const int64_t DK = k->ne[0], DV = v->ne[0], hs = H/G;
+    const int64_t L = rows ? rows->ne[0] : k->ne[1];
+    const int QT = GGML_FA_TILE_Q, B = GGML_FA_TILE_KV;
+    float scale;
+    memcpy(&scale, dst->op_params, sizeof(scale));
+    GGML_ASSERT(L > 0);
+    GGML_ASSERT(!mask || mask->ne[0] >= L);
+    const size_t stride = ggml_fa_schedule_stride(dst, params->nth);
+    const size_t cap = ggml_fa_schedule_rows(dst, params->nth);
+    GGML_ASSERT(params->wdata && params->wsize >= stride*params->nth);
+    auto * Q = reinterpret_cast<float *>(static_cast<char *>(params->wdata) + params->ith*stride);
+    auto * U = Q + cap*DK;
+    auto * M = U + cap*DV;
+    auto * S = M + cap;
+    auto * KQ = S + cap;
+    auto * mask32 = KQ + QT*B;
+    auto * K32 = mask32 + QT*B;
+    auto * V32 = K32 + B*DK;
+    int64_t first, last;
+    ggml_fa_schedule_heads(H, G, params->nth, params->ith, &first, &last);
+    const int32_t * idx = rows ? static_cast<const int32_t *>(rows->data) : nullptr;
+
+    for (int64_t h0 = first; h0 < last;) {
+        const int64_t kh = h0/hs;
+        const int64_t h1 = std::min(last, (kh+1)*hs);
+        const size_t nr = (h1-h0)*T;
+        GGML_ASSERT(nr <= cap);
+        // Both variants allocate and initialize the same persistent state.
+        for (int64_t h = h0; h < h1; ++h) {
+            for (int64_t t = 0; t < T; ++t) {
+                const size_t r = (h-h0)*T+t;
+                const char * src = static_cast<const char *>(q->data) + h*q->nb[2]+t*q->nb[1];
+                memcpy(Q+r*DK, src, DK*sizeof(float));
+            }
+        }
+        std::fill(M, M+nr, -INFINITY);
+        std::fill(S, S+nr, 0.0f);
+        memset(U, 0, nr*DV*sizeof(float));
+
+        auto pack = [&](int64_t ic, int len) {
+            for (int j = 0; j < len; ++j) {
+                const int64_t slot = idx ? std::max<int32_t>(idx[ic+j], 0) : ic+j;
+                GGML_ASSERT(slot < k->ne[1]);
+                const auto * kr = reinterpret_cast<const ggml_fp16_t *>(static_cast<const char *>(k->data) + slot*k->nb[1] + kh*k->nb[2]);
+                const auto * vr = reinterpret_cast<const ggml_fp16_t *>(static_cast<const char *>(v->data) + slot*v->nb[1] + kh*v->nb[2]);
+                for (int64_t d = 0; d < DK; ++d) {
+                    K32[d*B+j] = GGML_CPU_FP16_TO_FP32(kr[d]);
+                }
+                ggml_cpu_fp16_to_fp32(vr, V32+j*DV, DV);
+            }
+            // No stale padded lanes in either GEMM.
+            if (len < B) {
+                for (int64_t d = 0; d < DK; ++d) {
+                    std::fill(K32+d*B+len, K32+(d+1)*B, 0.0f);
+                }
+                std::fill(V32+len*DV, V32+B*DV, 0.0f);
+            }
+        };
+        auto step = [&](int64_t h, int64_t t, int nt, int64_t ic, int len, bool & packed) {
+            const size_t r = (h-h0)*T+t;
+            if (mask) {
+                bool skip = true;
+                for (int i = 0; i < nt; ++i) {
+                    const auto * mr = reinterpret_cast<const ggml_fp16_t *>(static_cast<const char *>(mask->data)
+                        + (t+i)*mask->nb[1] + (h%mask->ne[2])*mask->nb[2]);
+                    for (int j = 0; j < len; ++j) {
+                        const float x = GGML_CPU_FP16_TO_FP32(mr[ic+j]);
+                        mask32[i*B+j] = x;
+                        if (x != -INFINITY) skip = false;
+                    }
+                    std::fill(mask32+i*B+len, mask32+(i+1)*B, 0.0f);
+                }
+                if (skip) return;
+            }
+            if (!packed) {
+                pack(ic, len);
+                packed = true;
+            }
+            memset(KQ, 0, nt*B*sizeof(float));
+            simd_gemm(KQ, Q+r*DK, K32, nt, DK, B);
+            ggml_vec_scale_f32(nt*B, KQ, scale);
+            if (mask) ggml_vec_add_f32(nt*B, KQ, KQ, mask32);
+            for (int i = 0; i < nt; ++i) {
+                float * p = KQ+i*B;
+                std::fill(p+len, p+B, -INFINITY);
+                float mx;
+                ggml_vec_max_f32(B, &mx, p);
+                if (mx == -INFINITY) {
+                    std::fill(p, p+B, 0.0f);
+                    continue;
+                }
+                const float mnew = fmaxf(M[r+i], mx);
+                if (mnew > M[r+i]) {
+                    const float a = expf(M[r+i]-mnew);
+                    ggml_vec_scale_f32(DV, U+(r+i)*DV, a);
+                    S[r+i] *= a;
+                }
+                M[r+i] = mnew;
+                S[r+i] += ggml_vec_soft_max_f32(B, p, p, mnew);
+            }
+            simd_gemm(U+r*DV, KQ, V32, nt, B, DV);
+        };
+
+        if (history) {
+            for (int64_t ic = 0; ic < L; ic += B) {
+                const int len = std::min<int64_t>(B, L-ic);
+                bool packed = false;
+                for (int64_t h = h0; h < h1; ++h) {
+                    for (int64_t t = 0; t < T; t += QT) {
+                        step(h, t, std::min<int64_t>(QT, T-t), ic, len, packed);
+                    }
+                }
+            }
+        } else {
+            for (int64_t h = h0; h < h1; ++h) {
+                for (int64_t t = 0; t < T; t += QT) {
+                    const int nt = std::min<int64_t>(QT, T-t);
+                    for (int64_t ic = 0; ic < L; ic += B) {
+                        bool packed = false;
+                        step(h, t, nt, ic, std::min<int64_t>(B, L-ic), packed);
+                    }
+                }
+            }
+        }
+        for (int64_t h = h0; h < h1; ++h) {
+            for (int64_t t = 0; t < T; ++t) {
+                const size_t r = (h-h0)*T+t;
+                ggml_vec_scale_f32(DV, U+r*DV, S[r] == 0.0f ? 0.0f : 1.0f/S[r]);
+                memcpy(static_cast<char *>(dst->data) + h*dst->nb[1]+t*dst->nb[2], U+r*DV, DV*sizeof(float));
+            }
+        }
+        h0 = h1;
+    }
+}
+
 // Reduction function: combines partial results across KV chunks
 // Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
 static void ggml_flash_attn_ext_reduce_partials(
@@ -9496,6 +9644,21 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
+
+    const int schedule = ggml_fa_schedule_mode();
+    if (schedule && !use_ref && N >= GGML_FA_TILE_Q) {
+        // Fail closed on unsupported prefill rather than benchmarking a silent fallback.
+        GGML_ASSERT(ggml_fa_schedule_supported(dst, nth));
+        if (ith == 0) {
+            static std::once_flag announced;
+            std::call_once(announced, [schedule]() {
+                fprintf(stderr, "[FA schedule] %s-stationary, static 4-CU groups, Q/KV tiles 64/64\n",
+                        schedule == 2 ? "history" : "query");
+            });
+        }
+        ggml_compute_forward_flash_attn_ext_schedule(params, dst, schedule == 2);
+        return;
+    }
 
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = dst->src[5];

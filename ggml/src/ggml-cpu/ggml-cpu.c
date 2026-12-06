@@ -14,6 +14,7 @@
 #include "ops.h"
 #include "ggml.h"
 #include "common.h"
+#include "fa-schedule.h"
 #include "tiled/tiled.h"
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3017,6 +3018,9 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
+                        if (ggml_fa_schedule_mode() && ggml_fa_schedule_supported(node, n_tasks)) {
+                            prefill = MAX(prefill, ggml_fa_schedule_stride(node, n_tasks)*n_tasks);
+                        }
                         cur += MAX(prefill, decode);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
