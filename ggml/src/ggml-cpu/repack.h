@@ -52,6 +52,14 @@ using block_q8_0x8 = block<8, 8>;
 using block_q8_0x16 = block<8, 16>;
 using block_q8_0x32 = block<8, 32>;
 using block_q8_0x64 = block<8, 64>;
+// Q4_1 RVV1024: exactly 64 native blocks, transposed by packed-byte
+// position. Keep both native FP16 metadata values and all unsigned codes.
+struct block_q4_1x64 {
+    ggml_half d[64];
+    ggml_half m[64];
+    uint8_t qs[QK4_1 / 2 * 64];
+};
+static_assert(sizeof(block_q4_1x64) == 64 * sizeof(block_q4_1), "Q4_1 repack size");
 
 template<int N> struct block_q4_Kx{
     ggml_half d[N];      // super-block scale for quantized scales
@@ -208,6 +216,10 @@ void ggml_gemv_q4_0_8x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 void ggml_gemv_q4_0_16x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemv_q4_0_32x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemv_q4_0_64x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+#if defined(__riscv_v)
+void ggml_gemv_q4_1_64x1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_q4_1_64x1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+#endif
 void ggml_gemv_q8_0_8x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemv_q8_0_16x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemv_q8_0_32x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);

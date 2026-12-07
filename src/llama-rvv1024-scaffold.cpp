@@ -283,6 +283,16 @@ ggml_tensor * llm_graph_context::build_attn_rvv1024_qwen2(
 
     if (n_tokens == 1) {
         using namespace spacemit_kernels::rvv::fused1024;
+        // Opt in to eight history tasks without changing the packed Q/W_O ABI.
+        const char * decode_env = std::getenv("GGML_RVV1024_DECODE_WORKERS");
+        int decode_workers = DECODE6_WORKERS;
+        if (decode_env) {
+            if (std::strcmp(decode_env, "8") == 0) {
+                decode_workers = DECODE6_MAX_WORKERS;
+            } else if (std::strcmp(decode_env, "4") != 0) {
+                GGML_ABORT("GGML_RVV1024_DECODE_WORKERS must be 4 or 8");
+            }
+        }
         // Four three-head packed W_Q shards, each executed exactly once.
         ggml_tensor * q_args[] = { prepared, layer.wq_rvv1024, layer.wq_b };
         ggml_tensor * q = ggml_custom_4d(ctx0, GGML_TYPE_F16,
@@ -290,12 +300,12 @@ ggml_tensor * llm_graph_context::build_attn_rvv1024_qwen2(
             q_args, 3, rvv1024_decode6_q_fn, GGML_N_TASKS_MAX, nullptr);
         ggml_set_name(q, "rvv1024_decode6_q");
 
-        // Four workers: [KV0 first half, KV0 second half, KV1 first, KV1 second].
-        // Each returns SIX [U(128), m, l] states for later stable merging.
+        // Two or four history partitions per KV head, ordered KV-head major.
+        // Each task returns SIX [U(128), m, l] states for stable merging.
         ggml_tensor * attn_args[] = { q, k_cache, v_cache,
                                      inp->self_attn_mask.raw, kv_ready, k_columns };
         ggml_tensor * stats = ggml_custom_4d(ctx0, GGML_TYPE_F32,
-            DECODE6_STATE_STRIDE, N_Q_HEADS / N_KV_HEADS, DECODE6_WORKERS, 1,
+            DECODE6_STATE_STRIDE, N_Q_HEADS / N_KV_HEADS, decode_workers, 1,
             attn_args, 6, rvv1024_decode6_attention_fn, GGML_N_TASKS_MAX, nullptr);
         ggml_set_name(stats, "rvv1024_decode6_split_kv_stats");
 

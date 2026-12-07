@@ -94,7 +94,33 @@ inline constexpr const char * FORWARD_PROC = "ggml_cpu_rvv1024_prefill_forward";
 inline constexpr const char * DECODE6_Q_PROC = "ggml_cpu_rvv1024_decode6_split4_q";
 inline constexpr const char * DECODE6_ATTN_PROC = "ggml_cpu_rvv1024_decode6_split4_attn";
 inline constexpr const char * DECODE6_WO_PROC = "ggml_cpu_rvv1024_decode6_split4_wo";
+// The legacy split4 remains the default. Split8 changes only history ownership.
 inline constexpr int DECODE6_WORKERS = 4;
+inline constexpr int DECODE6_MAX_WORKERS = 8;
+inline constexpr int DECODE6_MAX_PARTITIONS = DECODE6_MAX_WORKERS / N_KV_HEADS;
+inline constexpr bool decode6_valid_workers(int64_t workers) {
+    return workers == DECODE6_WORKERS || workers == DECODE6_MAX_WORKERS;
+}
+
+struct decode6_history_range {
+    int64_t begin;
+    int64_t end;
+};
+
+// Distribute whole K-column blocks, including the final short block.
+// For two partitions this is the original ceil(blocks/2) split.
+inline constexpr decode6_history_range decode6_split_history(
+        int64_t n_kv, int partitions, int part) {
+    const int64_t blocks = (n_kv + KCOL_WIDTH - 1) / KCOL_WIDTH;
+    const int64_t base = blocks / partitions;
+    const int64_t extra = blocks % partitions;
+    const int64_t first = part * base + (part < extra ? part : extra);
+    const int64_t last = first + base + (part < extra ? 1 : 0);
+    const int64_t begin = first * KCOL_WIDTH;
+    const int64_t end = last * KCOL_WIDTH;
+    return {begin < n_kv ? begin : n_kv, end < n_kv ? end : n_kv};
+}
+
 inline constexpr int DECODE6_STATE_STRIDE = HEAD_DIM + 16; // U[128], m, l, 64B row padding
 using prefill_ready_fn = bool (*)();
 using prefill_forward_fn = void (*)(ggml_tensor * parts, int ith, int nth, void * userdata);

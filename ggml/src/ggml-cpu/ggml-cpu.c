@@ -3019,9 +3019,11 @@ struct ggml_cplan ggml_graph_plan(
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         const int schedule = ggml_fa_schedule_mode();
-                        if (schedule == 3 && ggml_fa_generated_supported(node, n_tasks)) {
+                        if (schedule == 4 && ggml_fa_qwen_supported(node, n_tasks)) {
+                            prefill = MAX(prefill, ggml_fa_qwen_stride()*n_tasks);
+                        } else if (schedule == 3 && ggml_fa_generated_supported(node, n_tasks)) {
                             prefill = MAX(prefill, ggml_fa_generated_stride()*n_tasks);
-                        } else if (schedule != 3 && schedule && ggml_fa_schedule_supported(node, n_tasks)) {
+                        } else if (schedule != 4 && schedule != 3 && schedule && ggml_fa_schedule_supported(node, n_tasks)) {
                             prefill = MAX(prefill, ggml_fa_schedule_stride(node, n_tasks)*n_tasks);
                         }
                         cur += MAX(prefill, decode);

@@ -1,8 +1,8 @@
-// Decode6 split-KV, one token, four workers:
+// Decode6 split-KV, one token, four or eight attention tasks:
 //   Q projection: 4 workers x 3 heads, one packed weight shard each.
-//   Attention: 4 workers x 6 heads; worker 2*kv_head + half owns half
-//              of that KV head's history.  Outputs (U[128], m, l).
-//   Merge + W_O: 4 workers x 3 heads; softmax-merge the two KV halves,
+//   Attention: 2 or 4 partitions per KV head; each task processes six
+//              heads and outputs (U[128], m, l).
+//   Merge + W_O: 4 workers x 3 heads; softmax-merge all KV partitions,
 //                normalize, quantize Q8, then run one packed W_O shard.
 //   Existing FP32 partial-Y reduction: 4 W_O output slabs -> final Y.
 // Only standard RVV1.0/Zvfh; K/V cache update remains the normal GGML path.
@@ -221,11 +221,12 @@ static void d6_attention_split(ggml_tensor * out, int worker) {
     const auto * vc=out->src[2];
     const auto * mask=out->src[3];
     const auto * cols=out->src[5];
-    const int kv_head=worker/2;
-    const int half=worker%2;
+    GGML_ASSERT(decode6_valid_workers(out->ne[2]) && worker>=0 && worker<out->ne[2]);
+    const int partitions=static_cast<int>(out->ne[2]/N_KV_HEADS);
+    const int kv_head=worker/partitions;
+    const int part=worker%partitions;
     GGML_ASSERT(out && out->type==GGML_TYPE_F32 && ggml_is_contiguous(out) &&
         out->ne[0]==DECODE6_STATE_STRIDE && out->ne[1]==D6_H &&
-        out->ne[2]==DECODE6_WORKERS &&
         q && q->type==GGML_TYPE_F16 && ggml_is_contiguous(q) &&
         q->ne[0]==HEAD_DIM && q->ne[1]==N_Q_HEADS &&
         kc && kc->type==GGML_TYPE_F16 && kc->ne[0]==HEAD_DIM && kc->ne[1]==N_KV_HEADS &&
@@ -237,9 +238,9 @@ static void d6_attention_split(ggml_tensor * out, int worker) {
     constexpr int bk=D6_BK;
     const int64_t n_kv=kc->ne[2];
     const int64_t blocks=(n_kv+bk-1)/bk;
-    const int64_t split=((blocks+1)/2)*bk;
-    const int64_t begin=half==0?0:split;
-    const int64_t end=half==0?(split<n_kv?split:n_kv):n_kv;
+    const auto range=decode6_split_history(n_kv,partitions,part);
+    const int64_t begin=range.begin;
+    const int64_t end=range.end;
     const bool v_trans=vc->nb[1]>vc->nb[2];
     const ptrdiff_t v_step=static_cast<ptrdiff_t>(v_trans?vc->nb[2]:vc->nb[0]);
     GGML_ASSERT(n_kv>0 && ((v_trans && vc->ne[0]==n_kv && vc->ne[1]==N_KV_HEADS && vc->ne[2]==HEAD_DIM) ||
@@ -326,32 +327,43 @@ static void d6_merge_and_wo(ggml_tensor * out, int group) {
       out->ne[0]==HIDDEN_DIM && out->ne[1]==1 && out->ne[2]==N_Q_GROUPS &&
       states && states->type==GGML_TYPE_F32 && ggml_is_contiguous(states) &&
       states->ne[0]==DECODE6_STATE_STRIDE && states->ne[1]==D6_H &&
-      states->ne[2]==DECODE6_WORKERS && wo && wo->type==GGML_TYPE_I8 &&
+      decode6_valid_workers(states->ne[2]) && wo && wo->type==GGML_TYPE_I8 &&
       wo->ne[0]==static_cast<int64_t>(WO_PACKED_BYTES) && wo->data);
+    const int partitions=static_cast<int>(states->ne[2]/N_KV_HEADS);
     const int kv_head=group/2;
     const int head_offset=(group%2)*Q_HEADS_TILE;
     alignas(64) int8_t q8[WO_BLOCKS_PER_Q_GROUP][Q4_BLOCK_SIZE];
     float scales[WO_BLOCKS_PER_Q_GROUP];
     for(int h=0;h<Q_HEADS_TILE;h++){
         const int hh=head_offset+h;
-        const auto * a=reinterpret_cast<const float *>(static_cast<const uint8_t *>(states->data)+
-            (2*kv_head)*states->nb[2]+hh*states->nb[1]);
-        const auto * b=reinterpret_cast<const float *>(static_cast<const uint8_t *>(states->data)+
-            (2*kv_head+1)*states->nb[2]+hh*states->nb[1]);
-        const float m0=a[HEAD_DIM],m1=b[HEAD_DIM];
-        const float l0=a[HEAD_DIM+1],l1=b[HEAD_DIM+1];
-        GGML_ASSERT(l0>0.0f || l1>0.0f);
-        const float m=m0>m1?m0:m1;
-        const float w0=l0>0.0f?d6_exp_neg(m0-m):0.0f;
-        const float w1=l1>0.0f?d6_exp_neg(m1-m):0.0f;
-        const float l=w0*l0+w1*l1;
+        // Combine UNNORMALIZED online-softmax states before Q8 and W_O.
+        // Empty/masked partitions have l=0 and U=0; avoid exp(-inf - -inf).
+        const float * partial[DECODE6_MAX_PARTITIONS] = {};
+        float w[DECODE6_MAX_PARTITIONS] = {};
+        float m=-__builtin_inff();
+        for(int p=0;p<partitions;p++){
+            partial[p]=reinterpret_cast<const float *>(static_cast<const uint8_t *>(states->data)+
+                (partitions*kv_head+p)*states->nb[2]+hh*states->nb[1]);
+            if(partial[p][HEAD_DIM+1]>0.0f && partial[p][HEAD_DIM]>m){
+                m=partial[p][HEAD_DIM];
+            }
+        }
+        for(int p=0;p<partitions;p++){
+            w[p]=partial[p][HEAD_DIM+1]>0.0f?d6_exp_neg(partial[p][HEAD_DIM]-m):0.0f;
+        }
+        float l=w[0]*partial[0][HEAD_DIM+1];
+        for(int p=1;p<partitions;p++){
+            l+=w[p]*partial[p][HEAD_DIM+1];
+        }
         GGML_ASSERT(l>0.0f);
         for(int offset=0;offset<HEAD_DIM;offset+=64){
-            const auto x0=__riscv_vle32_v_f32m2(a+offset,D6_VL);
-            const auto x1=__riscv_vle32_v_f32m2(b+offset,D6_VL);
-            const auto v=__riscv_vfmul_vf_f32m2(
-                __riscv_vfadd_vv_f32m2(__riscv_vfmul_vf_f32m2(x0,w0,D6_VL),
-                                       __riscv_vfmul_vf_f32m2(x1,w1,D6_VL),D6_VL),1.0f/l,D6_VL);
+            auto u=__riscv_vfmul_vf_f32m2(
+                __riscv_vle32_v_f32m2(partial[0]+offset,D6_VL),w[0],D6_VL);
+            for(int p=1;p<partitions;p++){
+                const auto x=__riscv_vle32_v_f32m2(partial[p]+offset,D6_VL);
+                u=__riscv_vfadd_vv_f32m2(u,__riscv_vfmul_vf_f32m2(x,w[p],D6_VL),D6_VL);
+            }
+            const auto v=__riscv_vfmul_vf_f32m2(u,1.0f/l,D6_VL);
             const int base=h*(HEAD_DIM/Q4_BLOCK_SIZE)+offset/Q4_BLOCK_SIZE;
             __riscv_vse8_v_i8mf2(q8[base+0],d6_quant32(v,0,scales[base+0]),Q4_BLOCK_SIZE);
             __riscv_vse8_v_i8mf2(q8[base+1],d6_quant32(v,1,scales[base+1]),Q4_BLOCK_SIZE);
@@ -391,7 +403,7 @@ static void d6_merge_and_wo(ggml_tensor * out, int group) {
 } // anonymous namespace
 #endif // RVV+Zvfh
 
-// Called through GGML CPU backend extension; all 3 stages use 4 workers.
+// Q/W_O keep four packed groups; attention uses the stats tensor's task count.
 void forward_decode6_q(ggml_tensor * out,int ith,int nth,void * userdata){
     (void)userdata;
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_zvfh)
@@ -418,14 +430,17 @@ void forward_decode6_attention(ggml_tensor * out,int ith,int nth,void * userdata
     (void)userdata;
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && defined(__riscv_zvfh)
     GGML_ASSERT(hardware_vlen_supported() && nth>0 && ith>=0 && ith<nth);
+    GGML_ASSERT(decode6_valid_workers(out->ne[2]));
+    const int workers=static_cast<int>(out->ne[2]);
     if(ith==0){
         static std::atomic_flag once=ATOMIC_FLAG_INIT;
         if(!once.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr,
-                "[RVV1024] decode6-split4: 4 workers, H6 each, 2 history partitions/KV head, BK128 PV64\n");
+                "[RVV1024] decode6-split%d: %d logical tasks, %d threads, H6 each, %d history partitions/KV head, BK128 PV64\n",
+                workers,workers,nth,workers/static_cast<int>(N_KV_HEADS));
         }
     }
-    for(int g=ith;g<DECODE6_WORKERS;g+=nth)d6_attention_split(out,g);
+    for(int g=ith;g<workers;g+=nth)d6_attention_split(out,g);
 #else
     (void)out;(void)ith;(void)nth;
     GGML_ABORT("RVV1024 decode attention requires RVV1024 + Zvfh");

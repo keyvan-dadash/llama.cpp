@@ -17,6 +17,7 @@
 #include <mutex>
 
 #include "fa-generated-rvv.h"
+#include "fa-qwen-rvv.h"
 
 // ggml_compute_forward_dup
 
@@ -9648,6 +9649,23 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_ref = params->use_ref;
 
     const int schedule = ggml_fa_schedule_mode();
+    if (schedule == 4 && !use_ref) {
+        // Fail closed on unsupported Qwen shapes, including decode.
+        GGML_ASSERT(ggml_fa_qwen_supported(dst, nth));
+#if defined(__riscv_v) && defined(__riscv_zvfh)
+        GGML_ASSERT(__riscv_vlenb() == 128);
+        if (ith == 0) {
+            static std::once_flag announced_qwen;
+            std::call_once(announced_qwen, []() {
+                fprintf(stderr, "[FA schedule] Qwen standalone RVV1024: 2T/1T x 6H, BK64 PV64, FP16 KV, stream-aware\n");
+            });
+        }
+        ggml_compute_forward_flash_attn_ext_qwen(params, dst);
+        return;
+#else
+        GGML_ABORT("GGML_FA_SCHEDULE=qwen requires RVV and Zvfh");
+#endif
+    }
     if (schedule == 3 && !use_ref && N >= GGML_FA_TILE_Q) {
         // No silent fallback for a requested fixed-kernel prefill experiment.
         GGML_ASSERT(ggml_fa_generated_supported(dst, nth));
