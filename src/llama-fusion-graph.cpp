@@ -23,6 +23,8 @@
 #include <vector>
 
 void llama_fusion_reduce_rvv(const float * const * src, int active, float * dst, int64_t n);
+void llama_fusion_reduce_residual_rvv(const float * const * src, int active, float * dst,
+                                      int64_t n, const float * residual);
 
 namespace {
 constexpr int B = 32; // FusionQ8 / Q4_0 block size, not a model dimension
@@ -248,6 +250,7 @@ void prefill(ggml_tensor * parts, int ith, int nth, void * userdata) {
 
 void reduce(ggml_tensor * dst, int ith, int nth, void * userdata) {
     const auto * parts = dst->src[0];
+    const auto * residual = dst->src[1];
     GGML_ASSERT(parts->data && dst->data && ggml_is_contiguous(parts) && ggml_is_contiguous(dst));
     const int64_t workers = parts->ne[2];
     GGML_ASSERT(parts->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
@@ -256,6 +259,17 @@ void reduce(ggml_tensor * dst, int ith, int nth, void * userdata) {
     const int64_t count = dst->ne[0] * dst->ne[1];
     const float * p = static_cast<const float *>(parts->data);
     float * y = static_cast<float *>(dst->data);
+    const float * x = nullptr;
+    if (residual) {
+        GGML_ASSERT(residual->data && residual->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(residual) && ggml_are_same_shape(residual, dst));
+        x = static_cast<const float *>(residual->data);
+        static std::atomic<bool> reported{false};
+        if (ith == 0 && !reported.load(std::memory_order_relaxed) &&
+                !reported.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_INFO("Fusion: RVV partial Y + residual reduction executed\n");
+        }
+    }
     // Partition the output, not the summands, to avoid atomic additions.
     const int64_t begin = count * ith / nth, end = count * (ith + 1) / nth;
     const llama_fusion::layer * l;
@@ -282,7 +296,11 @@ void reduce(ggml_tensor * dst, int ith, int nth, void * userdata) {
         for (int w = 0; w < workers; ++w) {
             if (mask & (1u << w)) src[active++] = p + int64_t(w) * count + i;
         }
-        llama_fusion_reduce_rvv(src, active, y + i, stop - i);
+        if (x) {
+            llama_fusion_reduce_residual_rvv(src, active, y + i, stop - i, x + i);
+        } else {
+            llama_fusion_reduce_rvv(src, active, y + i, stop - i);
+        }
         i = stop;
     }
 }
@@ -293,10 +311,10 @@ ggml_tensor * llm_graph_context::build_attn_fusion(
         const llama_model & model, const llama_layer & layer,
         ggml_tensor * x_norm, ggml_tensor * inp_pos,
         llm_graph_input_attn_kv * inp, ggml_tensor * rope_factors,
-        float kq_scale, int il) const {
+        float kq_scale, int il, ggml_tensor * residual) const {
 #if !defined(LLAMA_FUSION_DLOPEN) || !defined(__riscv) || !defined(LLAMA_FUSION_RVV_REDUCE)
     (void) model; (void) layer; (void) x_norm; (void) inp_pos; (void) inp;
-    (void) rope_factors; (void) kq_scale; (void) il;
+    (void) rope_factors; (void) kq_scale; (void) il; (void) residual;
     return nullptr;
 #else
     const char * enabled = std::getenv("LLAMA_FUSION_PREFILL");
@@ -428,13 +446,15 @@ ggml_tensor * llm_graph_context::build_attn_fusion(
             args, 7, prefill, GGML_N_TASKS_MAX, graph_userdata(ctx0, dispatch_config{&f, &l, attention_meta}));
     ggml_set_name(parts, "fusion_generated_partial_y");
     ggml_backend_sched_set_tensor_backend(sched, parts, backend_cpu);
-    ggml_tensor * red_args[] = { parts };
+    // The Llama caller supplies residual only for a bias-free, unpruned output.
+    GGML_ASSERT(!residual || !layer.wo_b);
+    ggml_tensor * red_args[] = { parts, residual };
     auto * y = ggml_custom_4d(ctx0, GGML_TYPE_F32, g.n, n_tokens, 1, 1,
-            red_args, 1, reduce, GGML_N_TASKS_MAX, graph_userdata(ctx0, &l));
-    ggml_set_name(y, "fusion_generated_reduce");
+            red_args, residual ? 2 : 1, reduce, GGML_N_TASKS_MAX, graph_userdata(ctx0, &l));
+    ggml_set_name(y, residual ? "fusion_generated_reduce_residual" : "fusion_generated_reduce");
     ggml_backend_sched_set_tensor_backend(sched, y, backend_cpu);
     if (layer.wo_b) y = ggml_add(ctx0, y, layer.wo_b);
-    cb(y, "fusion_generated_attn_out", il);
+    cb(y, residual ? "fusion_generated_residual_out" : "fusion_generated_attn_out", il);
     ggml_build_forward_expand(gf, y);
     return y;
 #endif

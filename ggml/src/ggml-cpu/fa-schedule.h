@@ -10,6 +10,7 @@ static inline int ggml_fa_schedule_mode(void) {
     const char * mode = getenv("GGML_FA_SCHEDULE");
     if (mode && strcmp(mode, "query") == 0)   return 1;
     if (mode && strcmp(mode, "history") == 0) return 2;
+    if (mode && strcmp(mode, "generated") == 0) return 3;
     return 0;
 }
 
@@ -71,4 +72,37 @@ static inline size_t ggml_fa_schedule_stride(const struct ggml_tensor * dst, int
     const size_t rows = ggml_fa_schedule_rows(dst, nth);
     const size_t floats = rows*(DK+DV+2) + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_KV*(DK+DV);
     return ((floats*sizeof(float)+63)/64)*64;
+}
+
+// Fixed Llama-3.2-1B / RVV1024 standalone generated FA experiment.
+// A single stream, 64 queries, 32 Q heads / 8 KV heads, Dq=Dv=64.
+static inline int ggml_fa_generated_supported(const struct ggml_tensor * dst, int nth) {
+    if (!ggml_fa_schedule_supported(dst, nth)) {
+        return 0;
+    }
+    const struct ggml_tensor * q = dst->src[0];
+    const struct ggml_tensor * k = dst->src[1];
+    const struct ggml_tensor * v = dst->src[2];
+    const struct ggml_tensor * mask = dst->src[3];
+    const struct ggml_tensor * rows = dst->src[5];
+    const int64_t L = rows ? rows->ne[0] : k->ne[1];
+    return q->ne[1] == 64 && q->ne[2] == 32 && k->ne[2] == 8 &&
+        q->ne[0] == 64 && k->ne[0] == 64 && v->ne[0] == 64 &&
+        dst->ne[3] == 1 && L > 0 && k->ne[1] > 0 &&
+        q->nb[1] % sizeof(float) == 0 && q->nb[2] % sizeof(float) == 0 &&
+        dst->nb[1] % sizeof(float) == 0 && dst->nb[2] % sizeof(float) == 0 &&
+        k->nb[1] % sizeof(ggml_fp16_t) == 0 && k->nb[2] % sizeof(ggml_fp16_t) == 0 &&
+        v->nb[1] % sizeof(ggml_fp16_t) == 0 && v->nb[2] % sizeof(ggml_fp16_t) == 0 &&
+        (!mask || (mask->ne[0] >= L && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+                   mask->nb[1] % sizeof(ggml_fp16_t) == 0)) &&
+        (!rows || (rows->ne[1] == 1 && rows->ne[2] == 1 && rows->ne[3] == 1));
+}
+
+static inline size_t ggml_fa_generated_stride(void) {
+    // One CU processes a single KV head at a time: 64 tokens x 4 Q heads.
+    // U/M/S (FP32), 3 x 256 mask (FP32), Q (FP16), K and optional V gather
+    // (FP16, 256 history rows). P/alpha are microkernel-local stack scratch.
+    const size_t bytes = sizeof(float)*(64*4*(64+2)+3*256)
+                       + sizeof(ggml_fp16_t)*(64*4*64+2*256*64);
+    return ((bytes+63)/64)*64;
 }

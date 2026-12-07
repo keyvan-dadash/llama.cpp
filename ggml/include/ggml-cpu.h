@@ -61,6 +61,17 @@ extern "C" {
     GGML_BACKEND_API void                          ggml_threadpool_pause         (struct ggml_threadpool * threadpool);
     GGML_BACKEND_API void                          ggml_threadpool_resume        (struct ggml_threadpool * threadpool);
 
+    // Opt-in llama-bench attention operator timing. Control only between
+    // synchronized CPU graphs; not a concurrent graph profiling API.
+    enum ggml_cpu_attn_profile_action {
+        GGML_CPU_ATTN_PROFILE_RESET,
+        GGML_CPU_ATTN_PROFILE_START,
+        GGML_CPU_ATTN_PROFILE_PAUSE,
+        GGML_CPU_ATTN_PROFILE_PRINT,
+    };
+    GGML_BACKEND_API void ggml_cpu_attn_profile_control(enum ggml_cpu_attn_profile_action action,
+            uint64_t prompt_tokens, uint64_t wall_ns);
+
     // ggml_graph_plan() has to be called before ggml_graph_compute()
     // when plan.work_size > 0, caller must allocate memory for plan.work_data
     GGML_BACKEND_API struct ggml_cplan ggml_graph_plan(

@@ -25,6 +25,7 @@
 #include "download.h"
 #include "fit.h"
 #include "ggml.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 #include "log.h"
 
@@ -2281,6 +2282,16 @@ int llama_bench(int argc, char ** argv) {
     auto * ggml_threadpool_new_fn = (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new");
     auto * ggml_threadpool_free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free");
 
+    const char * profile_env = std::getenv("GGML_ATTN_PROFILE");
+    const bool profile_attn = profile_env && std::strcmp(profile_env, "1") == 0;
+    auto * profile_control = profile_attn
+        ? (decltype(ggml_cpu_attn_profile_control) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_cpu_attn_profile_control")
+        : nullptr;
+    if (profile_attn && !profile_control) {
+        fprintf(stderr, "llama-bench: attention profiling requested but CPU backend lacks the profiling procedure\n");
+        return 1;
+    }
+
     // initialize llama.cpp
     if (!params.verbose) {
         llama_log_set(llama_null_log_callback, NULL);
@@ -2441,6 +2452,17 @@ int llama_bench(int argc, char ** argv) {
             }
         }
 
+        if (profile_attn) {
+            if (t.n_prompt <= 0 || t.n_gen != 0) {
+                fprintf(stderr, "llama-bench: GGML_ATTN_PROFILE=1 requires a prompt-only benchmark (-p N -n 0)\n");
+                llama_free(ctx);
+                ggml_threadpool_free_fn(threadpool);
+                llama_model_free(lmodel);
+                return 1;
+            }
+            profile_control(GGML_CPU_ATTN_PROFILE_RESET, 0, 0);
+        }
+
         for (int i = 0; i < params.reps; i++) {
             llama_memory_clear(llama_get_memory(ctx), false);
 
@@ -2481,6 +2503,11 @@ int llama_bench(int argc, char ** argv) {
                 }
             }
 
+            // The warmup, KV depth construction/restoration, and cache clear
+            // above are not part of this measured prompt repetition.
+            if (profile_attn) {
+                profile_control(GGML_CPU_ATTN_PROFILE_START, 0, 0);
+            }
             uint64_t t_start = get_time_ns();
 
             if (t.n_prompt > 0) {
@@ -2511,7 +2538,17 @@ int llama_bench(int argc, char ** argv) {
             }
 
             uint64_t t_ns = get_time_ns() - t_start;
+            // test_prompt has synchronized the context before returning.
+            if (profile_attn) {
+                profile_control(GGML_CPU_ATTN_PROFILE_PAUSE, 0, 0);
+            }
             t.samples_ns.push_back(t_ns);
+        }
+
+        if (profile_attn && !t.samples_ns.empty()) {
+            const uint64_t measured_tokens = uint64_t(t.n_prompt) * t.samples_ns.size();
+            const uint64_t elapsed_ns = std::accumulate(t.samples_ns.begin(), t.samples_ns.end(), uint64_t(0));
+            profile_control(GGML_CPU_ATTN_PROFILE_PRINT, measured_tokens, elapsed_ns);
         }
 
         if (p) {

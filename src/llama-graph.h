@@ -1166,7 +1166,8 @@ struct llm_graph_context {
             llm_graph_input_attn_kv * inp,
                   ggml_tensor * rope_factors,
                         float   kq_scale,
-                          int il) const;
+                          int il,
+                  ggml_tensor * residual = nullptr) const;
 
     // compute Q, K, V projections with optional bias and reshape
     // supports both fused wqkv and separate wq/wk/wv paths

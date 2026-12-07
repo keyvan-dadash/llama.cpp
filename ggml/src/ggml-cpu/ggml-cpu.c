@@ -3018,7 +3018,10 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
-                        if (ggml_fa_schedule_mode() && ggml_fa_schedule_supported(node, n_tasks)) {
+                        const int schedule = ggml_fa_schedule_mode();
+                        if (schedule == 3 && ggml_fa_generated_supported(node, n_tasks)) {
+                            prefill = MAX(prefill, ggml_fa_generated_stride()*n_tasks);
+                        } else if (schedule != 3 && schedule && ggml_fa_schedule_supported(node, n_tasks)) {
                             prefill = MAX(prefill, ggml_fa_schedule_stride(node, n_tasks)*n_tasks);
                         }
                         cur += MAX(prefill, decode);
@@ -3120,6 +3123,8 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+#include "attn-profile.h"
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3148,6 +3153,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    const bool profile = state->ith == 0 && atomic_load_explicit(&attn_profile_active, memory_order_relaxed);
+    enum attn_profile_kind profile_tail = ATTN_PROFILE_NONE;
+    int64_t profile_tail_begin = 0;
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3159,6 +3168,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+
+        const enum attn_profile_kind profile_kind = profile ? attn_profile_classify(node) : ATTN_PROFILE_NONE;
+        const int64_t profile_begin = profile_kind != ATTN_PROFILE_NONE ? ggml_time_us() : 0;
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
@@ -3177,6 +3189,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+            if (profile_kind != ATTN_PROFILE_NONE) {
+                attn_profile_record(profile_kind, profile_begin);
+            }
+        } else if (profile_kind != ATTN_PROFILE_NONE) {
+            // The final node uses the existing end-of-graph barrier below.
+            profile_tail = profile_kind;
+            profile_tail_begin = profile_begin;
         }
     }
 
@@ -3187,6 +3206,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+    if (profile_tail != ATTN_PROFILE_NONE) {
+        attn_profile_record(profile_tail, profile_tail_begin);
+    }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);

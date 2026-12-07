@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include <cstdlib>
+
 void llama_model_llama::load_arch_hparams(llama_model_loader & ml) {
     uint32_t n_vocab = 0;
     ml.get_key(LLM_KV_VOCAB_SIZE, n_vocab, false) || ml.get_arr_n(LLM_KV_TOKENIZER_LIST, n_vocab, false);
@@ -122,11 +124,14 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const char * residual_env = std::getenv("LLAMA_FUSION_RESIDUAL");
+    const bool fuse_residual = residual_env && residual_env[0] == '1' && residual_env[1] == '\0';
 
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
+        bool residual_fused = false;
 
         // norm
         cur = build_norm(inpL,
@@ -141,12 +146,22 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
 
             // Only decoder graphs with the ordinary KV cache may use Fusion.
             ggml_tensor * generated = nullptr;
+            ggml_tensor * residual = nullptr;
             if constexpr (!embed) {
+                // Keep the original bias and final output-row selection semantics.
+                if (fuse_residual && !model.layers[il].wo_b &&
+                        !(il == n_layer - 1 && inp_out_ids) &&
+                        inpSA->type == GGML_TYPE_F32 && ggml_is_contiguous(inpSA) &&
+                        inpSA->ne[0] == n_embd && inpSA->ne[1] == n_tokens &&
+                        inpSA->ne[2] == 1 && inpSA->ne[3] == 1) {
+                    residual = inpSA;
+                }
                 generated = build_attn_fusion(model, model.layers[il], cur, inp_pos, inp_attn,
-                        rope_factors, kq_scale, il);
+                        rope_factors, kq_scale, il, residual);
             }
             if (generated) {
                 cur = generated;
+                residual_fused = residual != nullptr;
             } else {
                 // compute Q and K and RoPE them
                 auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
@@ -179,13 +194,13 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
                         model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             }
-            cb(cur, "attn_out", il);
+            if (!residual_fused) cb(cur, "attn_out", il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        ggml_tensor * ffn_inp = residual_fused ? cur : ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
 
         // feed-forward network (non-MoE)

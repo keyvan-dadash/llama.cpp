@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "fa-generated-rvv.h"
+
 // ggml_compute_forward_dup
 
 static void ggml_compute_forward_dup_same_cont(
@@ -9646,6 +9648,23 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_ref = params->use_ref;
 
     const int schedule = ggml_fa_schedule_mode();
+    if (schedule == 3 && !use_ref && N >= GGML_FA_TILE_Q) {
+        // No silent fallback for a requested fixed-kernel prefill experiment.
+        GGML_ASSERT(ggml_fa_generated_supported(dst, nth));
+#if defined(__riscv_v) && defined(__riscv_zvfh)
+        GGML_ASSERT(__riscv_vlenb() == 128);
+        if (ith == 0) {
+            static std::once_flag announced_generated;
+            std::call_once(announced_generated, []() {
+                fprintf(stderr, "[FA schedule] generated standalone RVV1024, 3T x 4H, BK64 PG4, FP16 KV, history-major\n");
+            });
+        }
+        ggml_compute_forward_flash_attn_ext_generated(params, dst);
+        return;
+#else
+        GGML_ABORT("GGML_FA_SCHEDULE=generated requires RVV and Zvfh");
+#endif
+    }
     if (schedule && !use_ref && N >= GGML_FA_TILE_Q) {
         // Fail closed on unsupported prefill rather than benchmarking a silent fallback.
         GGML_ASSERT(ggml_fa_schedule_supported(dst, nth));
