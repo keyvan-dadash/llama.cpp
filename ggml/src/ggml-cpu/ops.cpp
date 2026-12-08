@@ -1,3 +1,4 @@
+#include "gdn-profile-local.h"
 #include "ops.h"
 
 #include "ggml-cpu.h"
@@ -11385,6 +11386,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
     const int64_t per_thread = S_v + (K > 1 ? S_v * S_v : 0);
     const int ith = params->ith;
+    gdn_profile_local::Scope gp({"generic4", S_v, H, n_tokens, n_seqs, K,
+        ith, params->nth, kda, 0}, ir1 > ir0 ? ir1 - ir0 : 0);
 
     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
     float * state_work  = K > 1 ? (delta + S_v) : nullptr;
@@ -11428,7 +11431,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        gp.mark(gdn_profile_local::setup);
         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        gp.mark(gdn_profile_local::state_in);
 
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
@@ -11444,6 +11449,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
 
+            gp.mark(gdn_profile_local::token_setup);
             if (kda) {
                 // precompute exp(g) into delta scratch (reused below)
                 for (int64_t i = 0; i < S_v; ++i) {
@@ -11457,6 +11463,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
             }
 
+            gp.mark(gdn_profile_local::decay);
             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
             for (int64_t j = 0; j < S_v; ++j) {
                 float sum = 0.0f;
@@ -11464,11 +11471,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 delta[j] = (v_d[j] - sum) * beta_val;
             }
 
+            gp.mark(gdn_profile_local::key_delta);
             // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
             for (int64_t j = 0; j < S_v; ++j) {
                 ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
             }
 
+            gp.mark(gdn_profile_local::state_update);
             // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
             for (int64_t j = 0; j < S_v; ++j) {
                 float sum = 0.0f;
@@ -11476,6 +11485,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 attn_data[j] = sum * scale;
             }
 
+            gp.mark(gdn_profile_local::query_output);
             attn_data += S_v * H; // advance to next token
 
             if (K > 1) {
@@ -11486,6 +11496,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
                 }
             }
+            gp.mark(gdn_profile_local::snapshot);
         }
     }
 }
