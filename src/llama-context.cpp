@@ -18,6 +18,8 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -2200,7 +2202,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // Preserve actual physical-batch membership, not inferred phase from
+        // token count. batch_idxs refers to the current llama_process input.
+        static const bool trace_ubatch = []() {
+            const char * v = std::getenv("GGML_CORE_TRACE");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        int64_t trace_u = 0;
+        if (trace_ubatch) {
+            trace_u = ggml_time_us();
+            std::string line = "K3TRACE U " + std::to_string(trace_u) + " " +
+                    std::to_string(ubatch.n_tokens) + " " + std::to_string(ubatch.n_seqs_unq) + " " +
+                    std::to_string((int) ubatch.equal_seqs());
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                const int32_t idx = ubatch.data && i < ubatch.data->batch_idxs.size() ? ubatch.data->batch_idxs[i] : -1;
+                const int32_t seq = ubatch.n_seq_id[i] == 1 ? ubatch.seq_id[i][0] : -1;
+                line += " " + std::to_string(idx) + ":" + std::to_string(seq) + ":" + std::to_string(ubatch.pos[i]);
+            }
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (trace_ubatch) {
+            std::fprintf(stderr, "K3TRACE V %" PRId64 " %" PRId64 " %d\n", trace_u, ggml_time_us(), (int) status);
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

@@ -486,6 +486,8 @@ typedef pthread_mutex_t    ggml_mutex_t;
 
 #endif
 
+#include "ggml-core-trace.h"
+
 // Threadpool def
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
@@ -493,6 +495,7 @@ struct ggml_threadpool {
 
     struct ggml_cgraph * cgraph;
     struct ggml_cplan  * cplan;
+    struct k3_trace_graph * core_trace; // non-null only during an opt-in traced graph
 
     // synchronization primitives
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
@@ -582,7 +585,7 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
-void ggml_barrier(struct ggml_threadpool * tp) {
+static inline void ggml_barrier_raw(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
@@ -618,6 +621,20 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     atomic_thread_fence(memory_order_seq_cst);
     #endif
 #endif
+}
+
+void ggml_barrier(struct ggml_threadpool * tp) {
+    // Capture barriers internal to an operator (including the Qwen job scheduler).
+    // Graph-node barriers below run with the TLS record cleared.
+    struct k3_trace_node * r = tp->core_trace ? k3_trace_inner : NULL;
+    if (!r) {
+        ggml_barrier_raw(tp);
+        return;
+    }
+    const int64_t begin = ggml_time_us();
+    ggml_barrier_raw(tp);
+    r->inner_us += ggml_time_us() - begin;
+    ++r->inner_count;
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -3159,6 +3176,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     enum attn_profile_kind profile_tail = ATTN_PROFILE_NONE;
     int64_t profile_tail_begin = 0;
 
+    struct k3_trace_graph * trace = tp->core_trace;
+    struct k3_trace_worker * tw = trace ? &trace->workers[state->ith] : NULL;
+    struct k3_trace_node * records = trace ? trace->records + (size_t) state->ith * trace->stride : NULL;
+    if (tw) {
+        k3_trace_cpu(&tw->cpu_begin, &tw->affinity_begin);
+        tw->enter = ggml_time_us();
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3174,6 +3199,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         const enum attn_profile_kind profile_kind = profile ? attn_profile_classify(node) : ATTN_PROFILE_NONE;
         const int64_t profile_begin = profile_kind != ATTN_PROFILE_NONE ? ggml_time_us() : 0;
 
+        struct k3_trace_node * tr = NULL;
+        if (tw) {
+            tr = &records[tw->count++];
+            tr->node = node_n;
+            tr->begin = ggml_time_us();
+            k3_trace_inner = tr;
+        }
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3183,6 +3216,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_compute_forward(&params, node);
         }
 
+        if (tr) {
+            tr->compute_end = ggml_time_us();
+            k3_trace_inner = NULL;
+            tr->fused = n_fused;
+            tr->barrier_begin = tr->barrier_end = tr->compute_end;
+        }
+
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
@@ -3190,7 +3230,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (node_n + 1 < cgraph->n_nodes) {
+            if (tr) {
+                tr->barrier_begin = ggml_time_us();
+            }
             ggml_barrier(state->threadpool);
+            if (tr) {
+                tr->barrier_end = ggml_time_us();
+            }
             if (profile_kind != ATTN_PROFILE_NONE) {
                 attn_profile_record(profile_kind, profile_begin);
             }
@@ -3207,7 +3253,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    if (tw) {
+        tw->tail_begin = ggml_time_us();
+    }
     ggml_barrier(state->threadpool);
+    if (tw) {
+        tw->tail_end = ggml_time_us();
+        k3_trace_cpu(&tw->cpu_end, &tw->affinity_end);
+        // Extra barrier only when tracing: publish all worker records before
+        // the owner formats/frees the buffer. Not counted as operator wait.
+        ggml_barrier_raw(tp);
+    }
     if (profile_tail != ATTN_PROFILE_NONE) {
         attn_profile_record(profile_tail, profile_tail_begin);
     }
@@ -3367,6 +3423,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     {
         threadpool->cgraph           = cgraph;
         threadpool->cplan            = cplan;
+        threadpool->core_trace       = NULL;
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
@@ -3462,6 +3519,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
+    threadpool->core_trace = k3_trace_create(n_threads, cgraph->n_nodes);
+
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
@@ -3498,6 +3557,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
 #endif
+
+    // The traced workers have passed the publication barrier; only the
+    // graph owner touches the trace buffer from this point on.
+    struct k3_trace_graph * trace = threadpool->core_trace;
+    threadpool->core_trace = NULL;
+    k3_trace_dump(trace, cgraph, n_threads, threadpool->ec);
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();

@@ -26,6 +26,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -4690,9 +4693,32 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            // Use the server's own phase flag. In particular, the last prompt
+            // token requests logits but is still a prompt token, not decode.
+            static const bool trace_batch = []() {
+                const char * v = std::getenv("GGML_CORE_TRACE");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            int64_t trace_b = 0;
+            if (trace_batch) {
+                trace_b = ggml_time_us();
+                std::string line = "K3TRACE B " + std::to_string(trace_b) + " " +
+                        std::to_string(off) + " " + std::to_string(batch.view.size());
+                for (int i = off; i < off + batch.view.size(); ++i) {
+                    const auto & t = batch.tokens[i];
+                    const auto & slot = slots[t.id_slot];
+                    const int task = slot.task ? slot.task->id : -1;
+                    line += " " + std::to_string(t.id_slot) + ":" + std::to_string(task) + ":" +
+                            (t.is_prompt ? "P" : "D") + ":" + std::to_string(t.pos[0]);
+                }
+                std::fprintf(stderr, "%s\n", line.c_str());
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+            }
+            if (trace_batch) {
+                std::fprintf(stderr, "K3TRACE E %" PRId64 " %" PRId64 " %d\n", trace_b, ggml_time_us(), ret);
             }
         });
 
