@@ -150,3 +150,22 @@ static inline size_t ggml_fa_qwen_stride(void) {
         sizeof(ggml_fp16_t)*(rows*GGML_FA_QWEN_D + GGML_FA_QWEN_D*GGML_FA_QWEN_BK);
     return ((bytes + 63)/64)*64;
 }
+
+// Shared scheduling metadata is separate from the per-worker scratch.
+// Reserve it regardless of the opt-in policy, so the C planner and C++
+// kernel agree even when benchmarking the original static assignment.
+struct ggml_fa_qwen_decode_job {
+    int64_t id;
+    int64_t cost;
+    int worker;
+};
+
+static inline size_t ggml_fa_qwen_workspace(const struct ggml_tensor * dst, int nth) {
+    const struct ggml_tensor * q = dst->src[0];
+    const int64_t jobs = 2*q->ne[3];
+    size_t bytes = ggml_fa_qwen_stride()*nth;
+    if (q->ne[1] == 1 && nth > 1 && jobs > nth) {
+        bytes += (size_t) jobs*sizeof(struct ggml_fa_qwen_decode_job);
+    }
+    return bytes;
+}

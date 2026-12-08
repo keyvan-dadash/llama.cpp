@@ -9657,7 +9657,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         if (ith == 0) {
             static std::once_flag announced_qwen;
             std::call_once(announced_qwen, []() {
-                fprintf(stderr, "[FA schedule] Qwen standalone RVV1024: 2T/1T x 6H, BK64 PV64, FP16 KV, stream-aware\n");
+                fprintf(stderr, "[FA schedule] Qwen standalone RVV1024: 2T/1T x 6H, BK64 PV64, FP16 KV, stream-aware, jobs=%s\n",
+                        ggml_fa_qwen::job_schedule_name());
             });
         }
         ggml_compute_forward_flash_attn_ext_qwen(params, dst);

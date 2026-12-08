@@ -6,6 +6,7 @@
 // The only data-layout adaptation is a temporary KCOL64 block and a
 // parameterized V row stride. No fused projections or persistent cache.
 #if defined(__riscv_v) && defined(__riscv_zvfh)
+#include <new>
 namespace ggml_fa_qwen {
 using ggml_fa_generated::exp_neg;
 using ggml_fa_generated::softmax_64;
@@ -259,6 +260,89 @@ static void merge_job(const ggml_compute_params * params, ggml_tensor * dst, con
             __riscv_vfmul_vf_f32m4(u, l > 0.0f ? 1.0f/l : 0.0f, D), D);
     }
 }
+// Opt-in A/B policies. Static is the original baseline. Dynamic uses the
+// native GGML chunk counter for independent jobs; balanced changes only
+// multi-stream one-query decode, preserving the original prefill schedule.
+enum class JobSchedule { STATIC, DYNAMIC, BALANCED };
+static inline JobSchedule job_schedule() {
+    static const JobSchedule mode = []() {
+        const char * env = getenv("GGML_FA_QWEN_SCHED");
+        if (!env || strcmp(env, "static") == 0) return JobSchedule::STATIC;
+        if (strcmp(env, "dynamic") == 0) return JobSchedule::DYNAMIC;
+        if (strcmp(env, "balanced") == 0) return JobSchedule::BALANCED;
+        GGML_ABORT("invalid GGML_FA_QWEN_SCHED: %s (expected static, dynamic, balanced)", env);
+    }();
+    return mode;
+}
+
+static inline const char * job_schedule_name() {
+    switch (job_schedule()) {
+        case JobSchedule::STATIC:   return "static";
+        case JobSchedule::DYNAMIC:  return "dynamic";
+        case JobSchedule::BALANCED: return "balanced";
+    }
+    GGML_ABORT("invalid Qwen job schedule");
+}
+
+// Count blocks that actually run QK/PV, not the padded K tensor extent.
+// Same visibility predicate as load_mask(). For N == 1 the two KV heads
+// of a stream have the same mask; scan once and reuse the estimate.
+static int64_t decode_visible_blocks(const ggml_tensor * mask, int64_t stream, int64_t L) {
+    if (!mask) return (L+BK-1)/BK;
+    const auto * row = reinterpret_cast<const _Float16 *>(address(mask, 0, 0, stream%mask->ne[3]));
+    int64_t blocks = 0;
+    for (int64_t ic = 0; ic < L; ic += BK) {
+        const size_t vl = std::min<int64_t>(BK, L-ic);
+        const auto m = __riscv_vle16_v_f16m1(row+ic, vl);
+        blocks += __riscv_vfirst_m_b16(__riscv_vmfne_vf_f16m1_b16(m, (_Float16) -INFINITY, vl), vl) >= 0;
+    }
+    return blocks;
+}
+
+// Longest-processing-time first (LPT): deterministic ties by job id and
+// then worker id. Cost is a block-count heuristic, not a measured time.
+static void assign_decode_jobs(ggml_fa_qwen_decode_job * jobs, int64_t n, int nth) {
+    std::sort(jobs, jobs+n, [](const ggml_fa_qwen_decode_job & a, const ggml_fa_qwen_decode_job & b) {
+        return a.cost != b.cost ? a.cost > b.cost : a.id < b.id;
+    });
+    int64_t load[8] = {};
+    for (int64_t i = 0; i < n; ++i) {
+        int worker = 0;
+        for (int w = 1; w < nth; ++w) {
+            if (load[w] < load[worker]) worker = w;
+        }
+        jobs[i].worker = worker;
+        load[worker] += jobs[i].cost;
+    }
+}
+
+static void run_balanced_decode(const ggml_compute_params * params, ggml_tensor * dst,
+        const Plan & plan, int64_t L, float scale, Scratch & s) {
+    GGML_ASSERT(plan.N == 1 && plan.tiles == 1 && plan.jobs > params->nth && params->nth <= 8);
+    auto * jobs = reinterpret_cast<ggml_fa_qwen_decode_job *>(
+        static_cast<char *>(params->wdata) + ggml_fa_qwen_stride()*params->nth);
+    if (params->ith == 0) {
+        const auto * mask = dst->src[3];
+        for (int64_t stream = 0; stream < plan.streams; ++stream) {
+            // Include a small fixed cost so entirely masked jobs still count.
+            const int64_t cost = 1 + decode_visible_blocks(mask, stream, L);
+            for (int kv = 0; kv < 2; ++kv) {
+                const int64_t j = 2*stream+kv;
+                new (jobs+j) ggml_fa_qwen_decode_job{j, cost, 0};
+            }
+        }
+        assign_decode_jobs(jobs, plan.jobs, params->nth);
+    }
+    // Publish the shared, read-only schedule before any worker consumes it.
+    ggml_barrier(params->threadpool);
+    for (int64_t i = 0; i < plan.jobs; ++i) {
+        if (jobs[i].worker != params->ith) continue;
+        const int64_t j = jobs[i].id;
+        run_job(dst, plan, j, 0, L, scale, s);
+        store_job(dst, plan, j, s);
+    }
+}
+
 } // namespace ggml_fa_qwen
 
 static void ggml_compute_forward_flash_attn_ext_qwen(
@@ -266,13 +350,32 @@ static void ggml_compute_forward_flash_attn_ext_qwen(
     using namespace ggml_fa_qwen;
     static_assert(sizeof(_Float16) == sizeof(ggml_fp16_t), "FP16 storage");
     GGML_ASSERT(params->wdata && ggml_fa_qwen_stride() >= sizeof(Scratch) &&
-                params->wsize >= ggml_fa_qwen_stride()*params->nth);
+                params->wsize >= ggml_fa_qwen_workspace(dst, params->nth));
     const Plan plan(dst->src[0]->ne[1], dst->src[0]->ne[3], params->nth);
     const int64_t L = dst->src[1]->ne[1];
     float scale;
     memcpy(&scale, dst->op_params, sizeof(scale));
     auto & s = scratch(params, params->ith);
     if (plan.jobs >= params->nth) {
+        const auto mode = job_schedule();
+        if (params->nth > 1 && plan.jobs > params->nth) {
+            if (mode == JobSchedule::BALANCED && plan.N == 1) {
+                run_balanced_decode(params, dst, plan, L, scale, s);
+                return;
+            }
+            if (mode == JobSchedule::DYNAMIC) {
+                // Match GGML's native dynamic chunk-distribution protocol.
+                GGML_ASSERT(plan.jobs <= INT32_MAX-params->nth);
+                if (params->ith == 0) ggml_threadpool_chunk_set(params->threadpool, params->nth);
+                ggml_barrier(params->threadpool);
+                for (int64_t j = params->ith; j < plan.jobs;
+                        j = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                    run_job(dst, plan, j, 0, L, scale, s);
+                    store_job(dst, plan, j, s);
+                }
+                return;
+            }
+        }
         for (int64_t j = params->ith; j < plan.jobs; j += params->nth) {
             run_job(dst, plan, j, 0, L, scale, s);
             store_job(dst, plan, j, s);
