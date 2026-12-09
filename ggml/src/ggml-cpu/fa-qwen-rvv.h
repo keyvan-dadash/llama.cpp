@@ -7,6 +7,7 @@
 // parameterized V row stride. No fused projections or persistent cache.
 #if defined(__riscv_v) && defined(__riscv_zvfh)
 #include <new>
+#include "ggml-core-trace-api.h"
 namespace ggml_fa_qwen {
 using ggml_fa_generated::exp_neg;
 using ggml_fa_generated::softmax_64;
@@ -144,6 +145,34 @@ struct Plan {
     int64_t qhi(int64_t job) const { return std::min(N, 2*(pairs*(job%tiles+1)/tiles)); }
 };
 
+// Local to the operator's worker; the C tracer owns the bounded event buffer.
+// Time intervals are nested inside the existing operator entry/exit stamps.
+struct JobTrace {
+    bool active;
+    ggml_k3_job_event event;
+    JobTrace(const Plan & plan, int kind, int mode, int64_t job, int64_t lo, int64_t hi,
+            int part = 0, int parts = 1) : active(ggml_k3_trace_jobs_enabled()) {
+        if (!active) return;
+        event = {};
+        event.kind = kind; event.mode = mode; event.job = job;
+        event.stream = job >= 0 ? plan.stream(job) : -1;
+        event.kv = job >= 0 ? plan.kv(job) : -1;
+        event.qlo = job >= 0 ? plan.qlo(job) : -1;
+        event.qhi = job >= 0 ? plan.qhi(job) : -1;
+        event.lo = lo; event.hi = hi; event.part = part; event.parts = parts;
+        if (kind != GGML_K3_RUN) event.packed_blocks = event.calls1 = event.calls2 = -1;
+        event.begin = ggml_time_us();
+    }
+    ~JobTrace() {
+        if (active) {
+            event.end = ggml_time_us();
+            ggml_k3_trace_job_record(&event);
+        }
+    }
+    JobTrace(const JobTrace &) = delete;
+    JobTrace & operator=(const JobTrace &) = delete;
+};
+
 static inline Scratch & scratch(const ggml_compute_params * params, int worker) {
     return *reinterpret_cast<Scratch *>(static_cast<char *>(params->wdata) + worker*ggml_fa_qwen_stride());
 }
@@ -171,7 +200,8 @@ static inline uint64_t load_mask(const ggml_tensor * mask, int64_t stream, int64
 }
 
 static void run_job(const ggml_tensor * dst, const Plan & plan, int64_t job,
-        int64_t begin, int64_t end, float scale, Scratch & s) {
+        int64_t begin, int64_t end, float scale, Scratch & s, int mode, int part = 0, int nparts = 1) {
+    JobTrace trace(plan, GGML_K3_RUN, mode, job, begin, end, part, nparts);
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
     const auto * v = dst->src[2];
@@ -217,6 +247,11 @@ static void run_job(const ggml_tensor * dst, const Plan & plan, int64_t job,
                     __riscv_vse16_v_f16m1(s.K[d], __riscv_vlse16_v_f16m1(src+d, k->nb[1], len), len);
                 }
                 packed = true;
+                if (trace.active) ++trace.event.packed_blocks;
+            }
+            if (trace.active) {
+                if (active == 2) ++trace.event.calls2;
+                else             ++trace.event.calls1;
             }
             const auto * vc = reinterpret_cast<const _Float16 *>(address(v, ic, kh, stream));
             if (active == 2) attention<2>(len, s.K[0], vc, v->nb[1]/sizeof(_Float16), masks, visible, scale, qp, up, mp, sp);
@@ -225,7 +260,8 @@ static void run_job(const ggml_tensor * dst, const Plan & plan, int64_t job,
     }
 }
 
-static inline void store_job(ggml_tensor * dst, const Plan & plan, int64_t job, const Scratch & s) {
+static inline void store_job(ggml_tensor * dst, const Plan & plan, int64_t job, const Scratch & s, int mode) {
+    JobTrace trace(plan, GGML_K3_STORE, mode, job, -1, -1);
     const int64_t t0 = plan.qlo(job), h0 = plan.kv(job)*H, stream = plan.stream(job);
     const int nr = (plan.qhi(job)-t0)*H;
     for (int r = 0; r < nr; ++r) {
@@ -239,6 +275,7 @@ static inline void store_job(ggml_tensor * dst, const Plan & plan, int64_t job, 
 // before any merge; each output row is written by exactly one worker.
 static void merge_job(const ggml_compute_params * params, ggml_tensor * dst, const Plan & plan,
         int64_t job, int part, int nparts) {
+    JobTrace trace(plan, GGML_K3_MERGE, GGML_K3_SPLIT, job, -1, -1, part, nparts);
     const int first = plan.first(job);
     const int64_t t0 = plan.qlo(job), h0 = plan.kv(job)*H, stream = plan.stream(job);
     const int nr = (plan.qhi(job)-t0)*H;
@@ -322,6 +359,7 @@ static void run_balanced_decode(const ggml_compute_params * params, ggml_tensor 
     auto * jobs = reinterpret_cast<ggml_fa_qwen_decode_job *>(
         static_cast<char *>(params->wdata) + ggml_fa_qwen_stride()*params->nth);
     if (params->ith == 0) {
+        JobTrace trace(plan, GGML_K3_PLAN, GGML_K3_BALANCED, -1, -1, -1);
         const auto * mask = dst->src[3];
         for (int64_t stream = 0; stream < plan.streams; ++stream) {
             // Include a small fixed cost so entirely masked jobs still count.
@@ -338,8 +376,8 @@ static void run_balanced_decode(const ggml_compute_params * params, ggml_tensor 
     for (int64_t i = 0; i < plan.jobs; ++i) {
         if (jobs[i].worker != params->ith) continue;
         const int64_t j = jobs[i].id;
-        run_job(dst, plan, j, 0, L, scale, s);
-        store_job(dst, plan, j, s);
+        run_job(dst, plan, j, 0, L, scale, s, GGML_K3_BALANCED);
+        store_job(dst, plan, j, s, GGML_K3_BALANCED);
     }
 }
 
@@ -370,15 +408,15 @@ static void ggml_compute_forward_flash_attn_ext_qwen(
                 ggml_barrier(params->threadpool);
                 for (int64_t j = params->ith; j < plan.jobs;
                         j = ggml_threadpool_chunk_add(params->threadpool, 1)) {
-                    run_job(dst, plan, j, 0, L, scale, s);
-                    store_job(dst, plan, j, s);
+                    run_job(dst, plan, j, 0, L, scale, s, GGML_K3_DYNAMIC);
+                    store_job(dst, plan, j, s, GGML_K3_DYNAMIC);
                 }
                 return;
             }
         }
         for (int64_t j = params->ith; j < plan.jobs; j += params->nth) {
-            run_job(dst, plan, j, 0, L, scale, s);
-            store_job(dst, plan, j, s);
+            run_job(dst, plan, j, 0, L, scale, s, GGML_K3_STATIC);
+            store_job(dst, plan, j, s, GGML_K3_STATIC);
         }
         return;
     }
@@ -390,7 +428,7 @@ static void ggml_compute_forward_flash_attn_ext_qwen(
     const int64_t blocks = (L+BK-1)/BK;
     const int64_t lo = std::min(L, BK*(blocks*part/nparts));
     const int64_t hi = std::min(L, BK*(blocks*(part+1)/nparts));
-    run_job(dst, plan, j, lo, hi, scale, s);
+    run_job(dst, plan, j, lo, hi, scale, s, GGML_K3_SPLIT, part, nparts);
     ggml_barrier(params->threadpool);
     merge_job(params, dst, plan, j, part, nparts);
 }

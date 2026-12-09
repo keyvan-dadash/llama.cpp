@@ -633,8 +633,10 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
     const int64_t begin = ggml_time_us();
     ggml_barrier_raw(tp);
-    r->inner_us += ggml_time_us() - begin;
+    const int64_t end = ggml_time_us();
+    r->inner_us += end - begin;
     ++r->inner_count;
+    k3_trace_record_inner(r, begin, end);
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -3179,6 +3181,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct k3_trace_graph * trace = tp->core_trace;
     struct k3_trace_worker * tw = trace ? &trace->workers[state->ith] : NULL;
     struct k3_trace_node * records = trace ? trace->records + (size_t) state->ith * trace->stride : NULL;
+    k3_trace_detail = tw;
     if (tw) {
         k3_trace_cpu(&tw->cpu_begin, &tw->affinity_begin);
         tw->enter = ggml_time_us();
@@ -3257,6 +3260,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         tw->tail_begin = ggml_time_us();
     }
     ggml_barrier(state->threadpool);
+    k3_trace_detail = NULL;
     if (tw) {
         tw->tail_end = ggml_time_us();
         k3_trace_cpu(&tw->cpu_end, &tw->affinity_end);
