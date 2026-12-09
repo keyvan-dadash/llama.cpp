@@ -81,7 +81,8 @@ std::unique_ptr<llama_attention_plugin> llama_attention_plugin::load(const std::
 #endif
 }
 
-void llama_attention_plugin::execute(const llama_attention_io & io, narrow_fn narrow, widen_fn widen) const {
+void llama_attention_plugin::execute(const llama_attention_io & io, narrow_fn narrow, widen_fn widen,
+        int ith, int nth) const {
     const int mode = io.queries == 1 ? FUSION_ATTENTION_DECODE : FUSION_ATTENTION_PREFILL;
     const auto & g = info(mode);
     require(update && narrow && widen && io.q && io.columns && io.v && io.out &&
@@ -96,7 +97,13 @@ void llama_attention_plugin::execute(const llama_attention_io & io, narrow_fn na
             io.q_head%4 == 0 && io.q_token%4 == 0 && io.out_head%4 == 0 && io.out_token%4 == 0 &&
             io.v_token%2 == 0 && io.mask_row%2 == 0, "unsupported tensor strides");
 
-    // Per-call scratch, not retained in the plugin. Q is converted once per
+    require(nth > 0 && ith >= 0 && ith < nth, "invalid worker index");
+    const int head_tiles = 1+(G-1)/H;
+    const int jobs_per_tile = g.hkv*head_tiles;
+    const int64_t jobs = (1+int64_t(io.queries-1)/T)*jobs_per_tile;
+    if (ith >= jobs) return;
+
+    // Per-worker scratch, not retained in the plugin. Q is converted once per
     // query row, state is kept across all history groups of that microtile.
     std::vector<uint16_t> q16(size_t(R)*Dq);
     std::vector<float> u(size_t(R)*Dv), m(R), l(R), mask32;
@@ -106,6 +113,15 @@ void llama_attention_plugin::execute(const llama_attention_io & io, narrow_fn na
     std::vector<int32_t> prefix(T), visible(T);
     for (int t = 0; t < io.queries;) {
         const int nt = std::min(T, io.queries-t);
+        // Round-robin ownership of complete (token tile, KV head, head tile)
+        // jobs. Keep every history group of a job on the same worker. Skip
+        // mask preparation on workers with no job in this token tile.
+        const int64_t first_job = int64_t(t/T)*jobs_per_tile;
+        const int64_t first = (ith - first_job%nth + nth)%nth;
+        if (first >= jobs_per_tile) {
+            t += nt;
+            continue;
+        }
         int max_visible = 0;
         bool generic = false;
         // Scan actual physical-slot masks once per token tile; never assume
@@ -134,7 +150,9 @@ void llama_attention_plugin::execute(const llama_attention_io & io, narrow_fn na
                 widen(src, mask32.data()+size_t(i)*io.history, io.history);
             }
         }
-        for (int kh = 0; kh < g.hkv; ++kh) for (int h = 0; h < G; h += H) {
+        for (int64_t job = first; job < jobs_per_tile; job += nth) {
+            const int kh = int(job/head_tiles);
+            const int h = int(job%head_tiles)*H;
             const int nh = std::min(H,G-h);
             std::fill(u.begin(),u.end(),0.0f);
             std::fill(m.begin(),m.end(),-std::numeric_limits<float>::infinity());

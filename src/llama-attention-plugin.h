@@ -34,7 +34,8 @@ struct llama_attention_plugin {
     llama_attention_plugin & operator=(const llama_attention_plugin &) = delete;
 
     const fusion_attention_info & info(int mode) const { return infos[mode]; }
-    void execute(const llama_attention_io & io, narrow_fn narrow, widen_fn widen) const;
+    void execute(const llama_attention_io & io, narrow_fn narrow, widen_fn widen,
+            int ith = 0, int nth = 1) const;
     ggml_tensor * build(ggml_context * ctx, ggml_tensor * q, ggml_tensor * columns,
             ggml_tensor * v, ggml_tensor * mask, ggml_tensor * k_ready,
             ggml_tensor * v_ready, float scale) const;

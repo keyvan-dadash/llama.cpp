@@ -8,11 +8,11 @@
 
 namespace {
 // This is an ordinary attention replacement, NOT the old fused Q/attention/Wo
-// graph. One task, one stream. The generated library never receives GGML
+// graph. One stream, independent query/head tiles per worker. The library never receives GGML
 // internals or creates worker threads. src[4/5] explicitly order both cache
 // writes before the consumer. src[6] holds graph-lifetime scale metadata.
 void attention_forward(ggml_tensor * dst, int ith, int nth, void * userdata) {
-    GGML_ASSERT(ith == 0 && nth == 1 && userdata);
+    GGML_ASSERT(nth > 0 && ith >= 0 && ith < nth && userdata);
     const auto * plugin = static_cast<const llama_attention_plugin *>(userdata);
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
@@ -31,7 +31,7 @@ void attention_forward(ggml_tensor * dst, int ith, int nth, void * userdata) {
     io.mask_row = mask ? mask->nb[1] : 0;
     io.out = dst->data; io.out_head = dst->nb[1]; io.out_token = dst->nb[2];
     try {
-        plugin->execute(io,ggml_fp32_to_fp16_row,ggml_fp16_to_fp32_row);
+        plugin->execute(io,ggml_fp32_to_fp16_row,ggml_fp16_to_fp32_row,ith,nth);
     } catch (const std::exception & e) {
         GGML_ABORT("%s", e.what());
     }
@@ -60,7 +60,7 @@ ggml_tensor * llama_attention_plugin::build(ggml_context * ctx, ggml_tensor * q,
     ggml_set_name(scale_desc,"attention_plugin_scale");
     ggml_tensor * args[] = {q,ggml_view_tensor(ctx,columns),v,mask,k_ready,v_ready,scale_desc};
     auto * dst = ggml_custom_4d(ctx,GGML_TYPE_F32,g.dv,g.hn,q->ne[2],1,args,7,
-            attention_forward,1,const_cast<llama_attention_plugin *>(this));
+            attention_forward,GGML_N_TASKS_MAX,const_cast<llama_attention_plugin *>(this));
     ggml_set_name(dst,"fusion_attention");
     return dst;
 }
