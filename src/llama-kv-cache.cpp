@@ -167,11 +167,11 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
-    // Stage 6B.1: only independent, single-sequence FP16 caches. In
-    // particular, keep the ordinary V cache non-transposed (FA enabled).
-    if (model.fusion && (other || reuse || n_seq_max != 1 || n_stream != 1 ||
+    // Stage 6B.1 / attention-only plugin: independent single-sequence FP16
+    // caches, ordinary non-transposed V (FA enabled).
+    if ((model.fusion || model.attention_plugin) && (other || reuse || n_seq_max != 1 || n_stream != 1 ||
             is_mla || type_k != GGML_TYPE_F16 || type_v != GGML_TYPE_F16 || v_trans)) {
-        throw std::runtime_error("Fusion: requires independent single-sequence FP16 K/V with non-transposed V (-fa on)");
+        throw std::runtime_error("Fusion/attention plugin: requires independent single-sequence FP16 K/V with non-transposed V (-fa on)");
     }
 
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -232,6 +232,9 @@ llama_kv_cache::llama_kv_cache(
             dev_name = ggml_backend_dev_name(dev);
         }
 
+        if (model.attention_plugin && buft != ggml_backend_cpu_buffer_type()) {
+            throw std::runtime_error("Attention plugin: CPU K/V storage required");
+        }
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
         ggml_context * ctx = ctx_for_buft(buft);
@@ -273,12 +276,14 @@ llama_kv_cache::llama_kv_cache(
             LLAMA_LOG_INFO("%s: Fusion K columns layer %u: KCOL=%lld, Dq=%lld, Hkv=%lld, blocks=%lld\n",
                     __func__, il, (long long) fusion_kcol, (long long) dq,
                     (long long) hkv, (long long) blocks);
-        } else if (!model.fusion && graph_requested &&
+        } else if (!model.fusion && (graph_requested || model.attention_plugin) &&
             type_k == GGML_TYPE_F16 && buft == ggml_backend_cpu_buffer_type() &&
             !other && n_stream == 1 &&
             hparams.n_embd_head_k(il) == 128 && hparams.n_head_kv(il) == 2) {
-            // Fixed BK128 storage; prefill consumes its two BK64 halves.
+            // Fixed KCOL128 storage, also used by the standalone plugin.
+            // Its BK must divide this physical column width.
             const int64_t col_width = spacemit_kernels::rvv::fused1024::KCOL_WIDTH;
+            GGML_ASSERT(!model.attention_plugin || col_width == 128);
             k_columns = ggml_new_tensor_4d(ctx, GGML_TYPE_F16,
                                             col_width, 128, 2, (kv_size + col_width - 1) / col_width);
             ggml_format_name(k_columns, "cache_%skcols_l%d", name_tag, il);
@@ -678,6 +683,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    GGML_ASSERT(!model.attention_plugin || shift == 0);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -728,6 +734,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    GGML_ASSERT(!model.attention_plugin || d == 1);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1292,7 +1299,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 bool llama_kv_cache::get_can_shift() const {
     // K-shift changes the normal cache outside cpy_k(). Do not use stale
     // Fusion columns: context shifts are outside the initial benchmark scope.
-    if (model.fusion) {
+    if (model.fusion || model.attention_plugin) {
         return false;
     }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
@@ -1358,6 +1365,10 @@ ggml_tensor * llama_kv_cache::get_k_columns(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k_columns;
+}
+
+const llama_attention_plugin * llama_kv_cache::get_attention_plugin() const {
+    return model.attention_plugin.get();
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -2468,8 +2479,8 @@ const slot_info_vec_t *   sinfos_in) {
     }
 
     // Experimental fresh-cache runs only. Reject before restoring any K rows.
-    if (model.fusion) {
-        throw std::runtime_error("Fusion: KV state restoration is not supported yet");
+    if (model.fusion || model.attention_plugin) {
+        throw std::runtime_error("Fusion/attention plugin: KV state restoration is not supported yet");
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
@@ -3226,6 +3237,10 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_k_columns(int32_t il) const {
     return kv->get_k_columns(il);
+}
+
+const llama_attention_plugin * llama_kv_cache_context::get_attention_plugin() const {
+    return kv->get_attention_plugin();
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {

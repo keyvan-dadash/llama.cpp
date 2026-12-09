@@ -12,6 +12,7 @@ struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+struct llama_attention_plugin;
 
 //
 // llama_kv_cache
@@ -168,9 +169,10 @@ public:
     ggml_tensor * get_k_storage(int32_t il) const;
 
     // Optional producer-side FP16 K columns (GGML dimensions, fastest first):
-    // handwritten [BK, Dq, Hkv, blocks]; Fusion [KCOL, Dq, blocks, Hkv].
-    // The loaded package selects the latter. Never mix the two consumers.
+    // handwritten/attention plugin [KCOL, Dq, Hkv, blocks]; old Fusion
+    // [KCOL, Dq, blocks, Hkv]. Never mix the two layouts.
     ggml_tensor * get_k_columns(int32_t il) const;
+    const llama_attention_plugin * get_attention_plugin() const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -427,6 +429,7 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_k_columns(int32_t il) const;
+    const llama_attention_plugin * get_attention_plugin() const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

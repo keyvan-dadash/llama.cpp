@@ -1,5 +1,6 @@
 #include "llama-model.h"
 #include "llama-fusion.h"
+#include "llama-attention-plugin.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"

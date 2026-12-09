@@ -21,6 +21,8 @@ set(LLAMA_CORE_SOURCES
     llama-rvv1024-scaffold.cpp
     llama-fusion.cpp
     llama-fusion-graph.cpp
+    llama-attention-plugin.cpp
+    llama-attention-plugin-graph.cpp
     llama-hparams.cpp
     llama-impl.cpp
     llama-io.cpp

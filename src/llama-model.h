@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_fusion;
+struct llama_attention_plugin;
 struct llama_model;
 
 // available models
@@ -757,6 +758,8 @@ struct llama_model {
 
     // Optional generated attention package, owned for the model lifetime.
     std::unique_ptr<llama_fusion> fusion;
+    // Independent attention-only ABI, not the old projection-fusion package.
+    std::unique_ptr<llama_attention_plugin> attention_plugin;
 
     llama_hparams hparams = {};
     llama_vocab   vocab;

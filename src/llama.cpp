@@ -11,6 +11,7 @@
 #include "llama-model-saver.h"
 #include "llama-model.h"
 #include "llama-fusion.h"
+#include "llama-attention-plugin.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -365,6 +366,33 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         if (params.vocab_only) {
             LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
             return {0, model_ptr.release()};
+        }
+
+        // Independent, attention-only library. Metadata calls must not execute
+        // RVV: the pinned compute thread checks runtime VLEN in update().
+        if (const char * path = std::getenv("LLAMA_ATTENTION_LIB"); path && *path) {
+            const char * old = std::getenv("LLAMA_FUSION_DIR");
+            const char * graph = std::getenv("LLAMA_RVV1024_GRAPH");
+            if ((old && *old) || !graph || std::strcmp(graph, "0") != 0) {
+                throw std::runtime_error("Attention plugin: unset LLAMA_FUSION_DIR and set LLAMA_RVV1024_GRAPH=0");
+            }
+            if (model->arch != LLM_ARCH_QWEN2 || params.n_gpu_layers != 0) {
+                throw std::runtime_error("Attention plugin: first experiment requires Qwen2/Qwen2.5 and -ngl 0");
+            }
+            for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+                const auto & hp = model->hparams;
+                if (hp.n_head(il) != 12 || hp.n_head_kv(il) != 2 ||
+                        hp.n_embd_head_k(il) != 128 || hp.n_embd_head_v(il) != 128) {
+                    throw std::runtime_error("Attention plugin: model layer geometry mismatch");
+                }
+            }
+            model->attention_plugin = llama_attention_plugin::load(path);
+            for (int mode = 0; mode < 2; ++mode) {
+                const auto & g = model->attention_plugin->info(mode);
+                LLAMA_LOG_INFO("%s: attention plugin %s: %s, VLEN=%d, %dT x %dH, BK=%d BV=%d J=%d PG=%d KCOL=%d\n",
+                        __func__, path, mode == FUSION_ATTENTION_PREFILL ? "prefill" : "decode",
+                        g.vlen_bits, g.tokens, g.heads, g.bk, g.bv, g.feature_groups, g.history_group, g.kcol);
+            }
         }
 
         // Stage 6A/6B.1: validate and retain a package. No generated attention dispatch yet.

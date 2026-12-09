@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-attention-plugin.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -3286,12 +3287,16 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_build_forward_expand(gf, k_cur);
 
     const auto * mctx_cur = inp->mctx;
+    const auto * plugin = mctx_cur->get_attention_plugin();
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k;
     ggml_tensor * v;
+    ggml_tensor * k_ready = nullptr;
+    ggml_tensor * v_ready = nullptr;
 
     if (cparams.training) {
+        GGML_ASSERT(!plugin && "Attention plugin is inference-only");
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
 
         k = k_cur;
@@ -3301,8 +3306,10 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+            k_ready = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+            ggml_build_forward_expand(gf, k_ready);
+            v_ready = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+            ggml_build_forward_expand(gf, v_ready);
         }
 
         k = mctx_cur->get_k(ctx0, il);
@@ -3312,7 +3319,24 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur;
+    if (plugin) {
+        // Fresh single-stream, single-core experiment only. Keep all other
+        // operators, the original KV cache, and the GGML scheduler unchanged.
+        // llama-bench sets its thread count after graph reservation; enforce
+        // one compute thread in attention_forward(), not at graph build.
+        GGML_ASSERT(cparams.flash_attn && ubatch.n_seqs_unq == 1 &&
+                !kv_rows && !kq_b && !sinks && !v_mla &&
+                hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap);
+        auto * columns = mctx_cur->get_k_columns(il);
+        GGML_ASSERT(columns && k_ready && v_ready);
+        auto * attn = plugin->build(ctx0, q, columns, v, kq_mask, k_ready, v_ready, kq_scale);
+        ggml_backend_sched_set_tensor_backend(sched, attn, backend_cpu);
+        cur = ggml_reshape_2d(ctx0, attn, attn->ne[0]*attn->ne[1], attn->ne[2]*attn->ne[3]);
+        ggml_build_forward_expand(gf, cur);
+    } else {
+        cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {
