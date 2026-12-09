@@ -376,17 +376,26 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             if ((old && *old) || !graph || std::strcmp(graph, "0") != 0) {
                 throw std::runtime_error("Attention plugin: unset LLAMA_FUSION_DIR and set LLAMA_RVV1024_GRAPH=0");
             }
-            if (model->arch != LLM_ARCH_QWEN2 || params.n_gpu_layers != 0) {
-                throw std::runtime_error("Attention plugin: first experiment requires Qwen2/Qwen2.5 and -ngl 0");
+            if ((model->arch != LLM_ARCH_QWEN2 && model->arch != LLM_ARCH_LLAMA) || params.n_gpu_layers != 0) {
+                throw std::runtime_error("Attention plugin: requires ordinary Qwen2 or Llama architecture and -ngl 0");
             }
-            for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-                const auto & hp = model->hparams;
-                if (hp.n_head(il) != 12 || hp.n_head_kv(il) != 2 ||
-                        hp.n_embd_head_k(il) != 128 || hp.n_embd_head_v(il) != 128) {
-                    throw std::runtime_error("Attention plugin: model layer geometry mismatch");
-                }
+            const auto & hp = model->hparams;
+            if (hp.swa_type != LLAMA_SWA_TYPE_NONE || hp.n_swa != 0 || hp.is_mla() ||
+                    hp.attn_soft_cap || hp.f_max_alibi_bias != 0.0f || hp.n_layer() != hp.n_layer_all) {
+                throw std::runtime_error("Attention plugin: requires uniform full-history attention without MLA, softcap, ALiBi or extra layers");
             }
             model->attention_plugin = llama_attention_plugin::load(path);
+            const auto & geom = model->attention_plugin->info(FUSION_ATTENTION_PREFILL);
+            // Both library modes were checked against one another by load().
+            // Check every actual layer before allocating a shadow cache.
+            for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+                if (!hp.has_kv(il) || hp.n_head(il) != uint32_t(geom.hn) ||
+                        hp.n_head_kv(il) != uint32_t(geom.hkv) ||
+                        hp.n_embd_head_k(il) != uint32_t(geom.dq) ||
+                        hp.n_embd_head_v(il) != uint32_t(geom.dv)) {
+                    throw std::runtime_error("Attention plugin: model layer geometry mismatch at layer " + std::to_string(il));
+                }
+            }
             for (int mode = 0; mode < 2; ++mode) {
                 const auto & g = model->attention_plugin->info(mode);
                 LLAMA_LOG_INFO("%s: attention plugin %s: %s, VLEN=%d, %dT x %dH, BK=%d BV=%d J=%d PG=%d KCOL=%d\n",

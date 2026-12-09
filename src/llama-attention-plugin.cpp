@@ -31,12 +31,13 @@ template<class T> T symbol(void * lib, const char * name) {
 bool pow2(int32_t n) { return n > 0 && (n & (n-1)) == 0; }
 
 void validate(const fusion_attention_info & g, int mode) {
-    // Initial adapter scope: the existing Qwen FP16 shadow-cache writer.
-    require(g.struct_size == sizeof(g) && g.hn == 12 && g.hkv == 2 &&
-            g.dq == 128 && g.dv == 128 && g.kcol == 128,
-            "unsupported geometry or metadata size (requires Qwen 12/2, Dq=Dv=128, KCOL128)");
+    // Geometry is model-specific, not Qwen-specific. Keep ABI v1's
+    // power-of-two head dimensions and the physical KCOL128 cache contract.
+    require(g.struct_size == sizeof(g) && g.hn > 0 && g.hkv > 0 &&
+            g.hn % g.hkv == 0 && pow2(g.dq) && pow2(g.dv) && g.kcol == 128,
+            "unsupported geometry or metadata size (requires integral GQA, power-of-two Dq/Dv, KCOL128)");
     require(pow2(g.vlen_bits) && g.vlen_bits >= 128 && g.vlen_bits <= 65536 &&
-            g.tokens > 0 && g.tokens <= 30 && g.heads > 0 && g.heads <= g.hn/g.hkv &&
+            g.tokens > 0 && g.tokens <= 30 && g.heads > 0 && g.heads <= 30 && g.heads <= g.hn/g.hkv &&
             g.tokens*g.heads <= 30 && (mode != FUSION_ATTENTION_DECODE || g.tokens == 1) &&
             pow2(g.bk) && g.bk <= g.kcol && g.kcol%g.bk == 0 &&
             pow2(g.bv) && g.bv <= g.dv && g.feature_groups > 0 && g.feature_groups <= g.dv/g.bv &&
@@ -75,7 +76,11 @@ std::unique_ptr<llama_attention_plugin> llama_attention_plugin::load(const std::
         require(describe(mode, &g) == 0, "get_info failed");
         validate(g, mode);
     }
-    require(p->infos[0].vlen_bits == p->infos[1].vlen_bits, "prefill/decode VLEN mismatch");
+    const auto & prefill = p->infos[FUSION_ATTENTION_PREFILL];
+    const auto & decode = p->infos[FUSION_ATTENTION_DECODE];
+    require(prefill.vlen_bits == decode.vlen_bits && prefill.hn == decode.hn &&
+            prefill.hkv == decode.hkv && prefill.dq == decode.dq && prefill.dv == decode.dv &&
+            prefill.kcol == decode.kcol, "prefill/decode geometry, VLEN or KCOL mismatch");
     p->update = symbol<update_fn>(p->library, "fusion_attention_update");
     return p;
 #endif

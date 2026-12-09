@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-fusion.h"
+#include "llama-attention-plugin.h"
 #include "llama-fusion-kv.h"
 #include "llama-context.h"
 #include "rvv1024_fused.h"
@@ -276,14 +277,27 @@ llama_kv_cache::llama_kv_cache(
             LLAMA_LOG_INFO("%s: Fusion K columns layer %u: KCOL=%lld, Dq=%lld, Hkv=%lld, blocks=%lld\n",
                     __func__, il, (long long) fusion_kcol, (long long) dq,
                     (long long) hkv, (long long) blocks);
-        } else if (!model.fusion && (graph_requested || model.attention_plugin) &&
+        } else if (model.attention_plugin) {
+            const auto & g = model.attention_plugin->info(FUSION_ATTENTION_PREFILL);
+            const int64_t dq = g.dq, dv = g.dv, hkv = g.hkv, col_width = g.kcol;
+            if (type_k != GGML_TYPE_F16 || type_v != GGML_TYPE_F16 ||
+                    buft != ggml_backend_cpu_buffer_type() || other || n_stream != 1 ||
+                    n_embd_k_gqa != dq*hkv || n_embd_v_gqa != dv*hkv ||
+                    hparams.n_embd_head_k(il) != dq || hparams.n_embd_head_v(il) != dv ||
+                    hparams.n_head_kv(il) != hkv) {
+                throw std::runtime_error("Attention plugin: incompatible CPU K/V storage");
+            }
+            // ABI v1 physical order: [block][KV head][feature][column].
+            // This is NOT the old full-Fusion head-major layout above.
+            k_columns = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, col_width, dq, hkv,
+                                            (kv_size + col_width - 1) / col_width);
+            ggml_format_name(k_columns, "cache_%skcols_l%d", name_tag, il);
+        } else if (!model.fusion && graph_requested &&
             type_k == GGML_TYPE_F16 && buft == ggml_backend_cpu_buffer_type() &&
             !other && n_stream == 1 &&
             hparams.n_embd_head_k(il) == 128 && hparams.n_head_kv(il) == 2) {
-            // Fixed KCOL128 storage, also used by the standalone plugin.
-            // Its BK must divide this physical column width.
+            // Preserve the handwritten Qwen cache contract when no plugin is loaded.
             const int64_t col_width = spacemit_kernels::rvv::fused1024::KCOL_WIDTH;
-            GGML_ASSERT(!model.attention_plugin || col_width == 128);
             k_columns = ggml_new_tensor_4d(ctx, GGML_TYPE_F16,
                                             col_width, 128, 2, (kv_size + col_width - 1) / col_width);
             ggml_format_name(k_columns, "cache_%skcols_l%d", name_tag, il);
@@ -1553,24 +1567,24 @@ static void rvv1024_k_columns_store_fn(ggml_tensor * dst, int ith, int nth, void
     (void) userdata;
     if (ith != 0) return;
 
-    const ggml_tensor * src = dst->src[0];    // post-RoPE K [256, n_tokens], often F32
+    const ggml_tensor * src = dst->src[0];    // post-RoPE K [Dq*Hkv, n_tokens], often F32
     const ggml_tensor * idxs = dst->src[1];   // true cache slots per token
-    const ggml_tensor * cols = dst->src[2];   // [BK, 128, 2, ceil(kv_size/BK)]; BK=128
-    const ggml_tensor * normal = dst->src[4]; // normal K [256, kv_size, 1]
+    const ggml_tensor * cols = dst->src[2];   // [KCOL, Dq, Hkv, blocks]
+    const ggml_tensor * normal = dst->src[4]; // normal K [Dq*Hkv, kv_size, 1]
     GGML_ASSERT(src && idxs && cols && normal && dst->src[3] &&
                 src->data && idxs->data && cols->data && normal->data);
+    const int64_t col_width = cols->ne[0], dq = cols->ne[1], hkv = cols->ne[2];
+    GGML_ASSERT(col_width > 0 && dq > 0 && hkv > 0 &&
+                cols->ne[3] == (normal->ne[1] + col_width - 1) / col_width);
     GGML_ASSERT((src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16) &&
-                src->ne[0] == 256 && src->ne[2] == 1);
+                src->ne[0] == hkv*dq && src->ne[2] == 1 && src->ne[3] == 1);
     // build_input_k_idxs() creates I64 indices (including global stream slots).
     GGML_ASSERT(idxs->type == GGML_TYPE_I64 && idxs->ne[0] == src->ne[1] &&
                 idxs->nb[0] == sizeof(int64_t));
-    GGML_ASSERT(cols->type == GGML_TYPE_F16 &&
-                cols->ne[0] == spacemit_kernels::rvv::fused1024::KCOL_WIDTH &&
-                cols->ne[1] == 128 && cols->ne[2] == 2 &&
+    GGML_ASSERT(cols->type == GGML_TYPE_F16 && ggml_is_contiguous(cols) &&
                 cols->nb[0] == sizeof(uint16_t));
-    const int64_t col_width = spacemit_kernels::rvv::fused1024::KCOL_WIDTH;
-    GGML_ASSERT(normal->type == GGML_TYPE_F16 && normal->ne[0] == 256 &&
-                normal->ne[2] == 1 && normal->nb[0] == sizeof(uint16_t));
+    GGML_ASSERT(normal->type == GGML_TYPE_F16 && normal->ne[0] == hkv*dq &&
+                normal->ne[2] == 1 && normal->ne[3] == 1 && normal->nb[0] == sizeof(uint16_t));
 
     for (int64_t token = 0; token < src->ne[1]; ++token) {
         int64_t slot;
@@ -1580,9 +1594,9 @@ static void rvv1024_k_columns_store_fn(ggml_tensor * dst, int ith, int nth, void
         const int64_t block = slot / col_width;
         const int64_t lane  = slot % col_width;
 
-        for (int64_t head = 0; head < 2; ++head) {
-            for (int64_t dim = 0; dim < 128; ++dim) {
-                const int64_t feature = head * 128 + dim;
+        for (int64_t head = 0; head < hkv; ++head) {
+            for (int64_t dim = 0; dim < dq; ++dim) {
+                const int64_t feature = head * dq + dim;
                 // GGML has already rounded Kcur (usually F32) to the
                 // exact FP16 representation stored by its standard cache op.
                 // Copy those *bits* instead of rounding FP32 a second time.
