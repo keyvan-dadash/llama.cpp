@@ -1,4 +1,5 @@
 # Extensions
+bench-results/
 
 *.a
 *.bat
