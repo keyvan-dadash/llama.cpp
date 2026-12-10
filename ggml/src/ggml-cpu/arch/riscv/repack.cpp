@@ -73,6 +73,108 @@ void ggml_quantize_mat_q8_0_4x1(const float * GGML_RESTRICT x,
         __riscv_vsseg4e8_v_i8mf4x4(out->qs, packed, vl);
     }
 }
+// Q4_1 x native Q8_1, 64 output channels per RVV1024 tile.
+// Unlike Q4_0, the stored nibbles are unsigned [0,15]. Each half-dot
+// fits i16 even for an activation code of -128: 16*15*128 = 30720.
+// Widen the final sum, then apply the original scale and affine correction.
+static inline __attribute__((always_inline)) void q4_1_mac_pair_64(
+        vint16m1_t & lo, vint16m1_t & hi, vint8mf2_t qlo, vint8mf2_t qhi,
+        const block_q8_1 & a, int j) {
+    constexpr size_t vl = 64;
+    lo = __riscv_vwmacc_vx_i16m1(lo, a.qs[j], qlo, vl);
+    hi = __riscv_vwmacc_vx_i16m1(hi, a.qs[16 + j], qhi, vl);
+}
+
+static inline __attribute__((always_inline)) _Float16 q4_1_half(ggml_half v) {
+    _Float16 out;
+    static_assert(sizeof(out) == sizeof(v), "FP16 storage");
+    memcpy(&out, &v, sizeof(out));
+    return out;
+}
+
+static inline __attribute__((always_inline)) vfloat32m2_t q4_1_accumulate_64(
+        vfloat32m2_t f, vint16m1_t lo, vint16m1_t hi,
+        vfloat16m1_t wd, vfloat16m1_t wm, const block_q8_1 & a) {
+    constexpr size_t vl = 64;
+    const vint32m2_t dot = __riscv_vwadd_vv_i32m2(lo, hi, vl);
+    const vfloat32m2_t scale = __riscv_vfwmul_vf_f32m2(wd, q4_1_half(a.data.data.d), vl);
+    const vfloat32m2_t offset = __riscv_vfwmul_vf_f32m2(wm, q4_1_half(a.data.data.s), vl);
+    // Keep the affine correction inside the block contribution, as in
+    // ggml_vec_dot_q4_1_q8_1. Normal FP32 contraction differences are possible.
+    const vfloat32m2_t term = __riscv_vfmacc_vv_f32m2(offset,
+            __riscv_vfcvt_f_x_v_f32m2(dot, vl), scale, vl);
+    return __riscv_vfadd_vv_f32m2(f, term, vl);
+}
+
+template<int T>
+static __attribute__((noinline)) void ggml_q4_1_64x1_q8_1_tile(
+        int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    static_assert(T == 1 || T == 4, "Q4_1 token tile");
+    static_assert(QK4_1 == 32 && QK8_1 == 32, "Q4_1/Q8_1 group size");
+    constexpr size_t vl = 64;
+    GGML_ASSERT(__riscv_vlenb() == 128);
+    GGML_ASSERT(n % QK4_1 == 0 && nc % 64 == 0 && nr % T == 0);
+    const int nb = n / QK4_1;
+    const auto * a = static_cast<const block_q8_1 *>(vy);
+    const auto * w = static_cast<const block_q4_1x64 *>(vx);
+
+    // Weight tile outermost, as in the Q4_0 RVV repacked GEMM.
+    for (int x = 0; x < nc / 64; ++x) {
+        const auto * wp = w + size_t(x) * nb;
+        for (int y = 0; y < nr; y += T) {
+            const auto * a0 = a + size_t(y) * nb;
+            const auto * a1 = a0 + (T == 4 ? nb : 0);
+            const auto * a2 = a0 + (T == 4 ? 2 * size_t(nb) : 0);
+            const auto * a3 = a0 + (T == 4 ? 3 * size_t(nb) : 0);
+            vfloat32m2_t f0 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+            vfloat32m2_t f1 = f0, f2 = f0, f3 = f0;
+            for (int b = 0; b < nb; ++b) {
+                vint16m1_t lo0 = __riscv_vmv_v_x_i16m1(0, vl);
+                vint16m1_t hi0 = lo0;
+                vint16m1_t lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0, lo3 = lo0, hi3 = lo0;
+                for (int j = 0; j < QK4_1 / 2; ++j) {
+                    const vuint8mf2_t packed = __riscv_vle8_v_u8mf2(wp[b].qs + j * 64, vl);
+                    const vint8mf2_t qlo = __riscv_vreinterpret_v_u8mf2_i8mf2(
+                            __riscv_vand_vx_u8mf2(packed, 0x0f, vl));
+                    const vint8mf2_t qhi = __riscv_vreinterpret_v_u8mf2_i8mf2(
+                            __riscv_vsrl_vx_u8mf2(packed, 4, vl));
+                    q4_1_mac_pair_64(lo0, hi0, qlo, qhi, a0[b], j);
+                    if constexpr (T == 4) {
+                        q4_1_mac_pair_64(lo1, hi1, qlo, qhi, a1[b], j);
+                        q4_1_mac_pair_64(lo2, hi2, qlo, qhi, a2[b], j);
+                        q4_1_mac_pair_64(lo3, hi3, qlo, qhi, a3[b], j);
+                    }
+                }
+                const vfloat16m1_t wd = __riscv_vle16_v_f16m1((const _Float16 *) wp[b].d, vl);
+                const vfloat16m1_t wm = __riscv_vle16_v_f16m1((const _Float16 *) wp[b].m, vl);
+                f0 = q4_1_accumulate_64(f0, lo0, hi0, wd, wm, a0[b]);
+                if constexpr (T == 4) {
+                    f1 = q4_1_accumulate_64(f1, lo1, hi1, wd, wm, a1[b]);
+                    f2 = q4_1_accumulate_64(f2, lo2, hi2, wd, wm, a2[b]);
+                    f3 = q4_1_accumulate_64(f3, lo3, hi3, wd, wm, a3[b]);
+                }
+            }
+            __riscv_vse32_v_f32m2(s + size_t(y) * bs + x * 64, f0, vl);
+            if constexpr (T == 4) {
+                __riscv_vse32_v_f32m2(s + size_t(y + 1) * bs + x * 64, f1, vl);
+                __riscv_vse32_v_f32m2(s + size_t(y + 2) * bs + x * 64, f2, vl);
+                __riscv_vse32_v_f32m2(s + size_t(y + 3) * bs + x * 64, f3, vl);
+            }
+        }
+    }
+}
+
+void ggml_gemv_q4_1_64x1_q8_1(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    GGML_ASSERT(nr == 1);
+    ggml_q4_1_64x1_q8_1_tile<1>(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q4_1_64x1_q8_1(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    ggml_q4_1_64x1_q8_1_tile<4>(n, s, bs, vx, vy, nr, nc);
+}
 #endif // __riscv_v && __riscv_zvfh
 
 void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {

@@ -4913,6 +4913,39 @@ template <> int repack<block_q4_0, 1, 32>(struct ggml_tensor * t, const void * d
 template <> int repack<block_q4_0, 1, 64>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q4_0_to_q4_0_Mx1_bl<64>(t, data, data_size);
 }
+#if defined(__riscv_v)
+// Byte-preserving Q4_1 repack. The weight buffer size stays unchanged.
+// Output order: output-channel tile, reduction block, packed byte, lane.
+template <> int repack<block_q4_1, 1, 64>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_Q4_1 && ggml_n_dims(t) == 2);
+    GGML_ASSERT(t->ne[0] % QK4_1 == 0 && t->ne[1] % 64 == 0);
+    const int64_t nb = t->ne[0] / QK4_1;
+    const int64_t nc = t->ne[1];
+    GGML_ASSERT(data_size == size_t(nb * nc) * sizeof(block_q4_1));
+    const auto * src = static_cast<const block_q4_1 *>(data);
+    auto * dst = static_cast<block_q4_1x64 *>(t->data);
+    for (int64_t x = 0; x < nc / 64; ++x) {
+        for (int64_t b = 0; b < nb; ++b) {
+            block_q4_1x64 out;
+            for (int c = 0; c < 64; ++c) {
+                const auto & w = src[(x * 64 + c) * nb + b];
+                out.d[c] = w.data.data.d;
+                out.m[c] = w.data.data.m;
+                for (int j = 0; j < QK4_1 / 2; ++j) {
+                    out.qs[j * 64 + c] = w.qs[j];
+                }
+            }
+            *dst++ = out;
+        }
+    }
+    static const bool announced = []() {
+        GGML_LOG_INFO("[Q4_1 repack] RVV1024, 64 channels x 4 tokens, native Q8_1\n");
+        return true;
+    }();
+    GGML_UNUSED(announced);
+    return 0;
+}
+#endif
 
 // Q8_0
 template <> int repack<block_q8_0, 1, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
@@ -5096,6 +5129,11 @@ template <> void gemv<block_q4_0, 1, 32, GGML_TYPE_Q8_0>(int n, float * s, size_
 template <> void gemv<block_q4_0, 1, 64, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q4_0_64x1_q8_0(n, s, bs, vx, vy, nr, nc);
 }
+#if defined(__riscv_v)
+template <> void gemv<block_q4_1, 1, 64, GGML_TYPE_Q8_1>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_q4_1_64x1_q8_1(n, s, bs, vx, vy, nr, nc);
+}
+#endif
 
 // Q8_0
 template <> void gemv<block_q8_0, 1, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -5279,6 +5317,11 @@ template <> void gemm<block_q4_0, 1, 32, GGML_TYPE_Q8_0>(int n, float * s, size_
 template <> void gemm<block_q4_0, 1, 64, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q4_0_64x1_q8_0(n, s, bs, vx, vy, nr, nc);
 }
+#if defined(__riscv_v)
+template <> void gemm<block_q4_1, 1, 64, GGML_TYPE_Q8_1>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q4_1_64x1_q8_1(n, s, bs, vx, vy, nr, nc);
+}
+#endif
 
 // Q8_0
 template <> void gemm<block_q8_0, 1, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -5515,8 +5558,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             char * wdata_ptr = wdata + i12 * nbw2;
 
             for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
-                ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
-                                                            (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
+                if constexpr (PARAM_TYPE == GGML_TYPE_Q8_1) {
+                    // Preserve native Q8_1 row layout, including the stored
+                    // FP16 sum. The Q4_1 kernel consumes four ordinary rows.
+                    for (int r = 0; r < 4; ++r) {
+                        from_float((float *) (data_ptr + (i11 + r) * nb11),
+                                   (void *) (wdata_ptr + (i11 + r) * nbw1), ne10);
+                    }
+                } else {
+                    ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
+                                                                (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
+                }
             }
 
             const int64_t i11_processed = ne11 - ne11 % 4;
@@ -5796,6 +5848,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_q4_0, 1, 64, GGML_TYPE_Q8_0> q4_0_64x1_q8_0;
 
 #if defined(__riscv_v)
+    static const ggml::cpu::repack::tensor_traits<block_q4_1, 1, 64, GGML_TYPE_Q8_1> q4_1_64x1_q8_1;
     // Experimental, byte-preserving Q6_K output projection repack.
     static const ggml::cpu::repack::tensor_traits<block_q6_K, 1, 64, GGML_TYPE_Q8_K> q6_K_64x1_q8_K;
 #endif
@@ -5835,6 +5888,22 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 1, 16, GGML_TYPE_Q8_0> mxfp4_16x1_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 1, 32, GGML_TYPE_Q8_0> mxfp4_32x1_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 1, 64, GGML_TYPE_Q8_0> mxfp4_64x1_q8_0;
+#endif
+#if defined(__riscv_v) && defined(__riscv_zvfh)
+    if (cur->type == GGML_TYPE_Q4_1) {
+        // Opt in before model loading. Keep baseline and candidate in the
+        // same executable; the packed weights cannot be switched in place.
+        static const bool enabled = []() {
+            const char * value = std::getenv("GGML_RVV_Q4_1_REPACK");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (enabled && ggml_cpu_has_riscv_v() && __riscv_vlenb() == 128 &&
+                ggml_n_dims(cur) == 2 && ggml_is_contiguous(cur) &&
+                cur->ne[0] % QK4_1 == 0 && cur->ne[1] % 64 == 0) {
+            return &q4_1_64x1_q8_1;
+        }
+        return nullptr;
+    }
 #endif
 
     if (cur->type == GGML_TYPE_Q4_0) {
