@@ -9186,7 +9186,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     // Use FP16 Q/K with FP32 widening accumulation on supported tiles.
     const bool qk_f16 = __riscv_vlenb() >= 128 &&
                         q->type == GGML_TYPE_F32 && kv_type == GGML_TYPE_F16 &&
-                        DK == 128 && DV == 128 && KV_TILE_SZ == 64 && Q_TILE_SZ % 4 == 0;
+                        KV_TILE_SZ == 64 && Q_TILE_SZ % 4 == 0;
     if (qk_f16) {
         static std::atomic_flag once = ATOMIC_FLAG_INIT;
         if (!once.test_and_set(std::memory_order_relaxed)) {
