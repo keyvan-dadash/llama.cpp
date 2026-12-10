@@ -5891,13 +5891,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
 #endif
 #if defined(__riscv_v) && defined(__riscv_zvfh)
     if (cur->type == GGML_TYPE_Q4_1) {
-        // Opt in before model loading. Keep baseline and candidate in the
-        // same executable; the packed weights cannot be switched in place.
-        static const bool enabled = []() {
-            const char * value = std::getenv("GGML_RVV_Q4_1_REPACK");
-            return value && std::strcmp(value, "1") == 0;
-        }();
-        if (enabled && ggml_cpu_has_riscv_v() && __riscv_vlenb() == 128 &&
+        if (ggml_cpu_has_riscv_v() && __riscv_vlenb() == 128 &&
                 ggml_n_dims(cur) == 2 && ggml_is_contiguous(cur) &&
                 cur->ne[0] % QK4_1 == 0 && cur->ne[1] % 64 == 0) {
             return &q4_1_64x1_q8_1;
