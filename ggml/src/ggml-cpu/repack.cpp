@@ -6011,9 +6011,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
 #if defined(__riscv_v) && defined(__riscv_zvfh)
-        // Select the output repack only before model loading.
-        static const bool enable_q6k = ggml::cpu::repack::q6k_repack_env("GGML_RVV1024_Q6_K_REPACK");
-        if (enable_q6k && ggml_cpu_has_riscv_v() && __riscv_vlenb() == 128 &&
+        // Select the output repack only for the supported hardware and shape.
+        if (ggml_cpu_has_riscv_v() && __riscv_vlenb() == 128 &&
                 std::strcmp(cur->name, "output.weight") == 0 &&
                 ggml_n_dims(cur) == 2 && cur->ne[0] % QK_K == 0 && cur->ne[1] % 64 == 0) {
             return &q6_K_64x1_q8_K;
