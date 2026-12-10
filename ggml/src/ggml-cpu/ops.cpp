@@ -9105,6 +9105,39 @@ static inline void ggml_rvv_fa_qk_f16_x4(
 }
 #endif
 
+#if defined(__riscv_v) && defined(__riscv_zvfh)
+// PV with FP16 V storage, FP32 P and FP32 accumulation. Load each V
+// vector once for four query rows; widen in registers instead of packing V32.
+static inline void ggml_rvv_fa_pv_f16_x4(
+        float * u0, float * u1, float * u2, float * u3,
+        const float * p0, const float * p1, const float * p2, const float * p3,
+        const ggml_fp16_t * const * rows, int nkeys, int64_t dv) {
+    static_assert(sizeof(ggml_fp16_t) == sizeof(uint16_t), "FP16 storage");
+    for (int64_t d = 0; d < dv;) {
+        const size_t vl = __riscv_vsetvl_e16m1(dv - d);
+        auto a0 = __riscv_vle32_v_f32m2(u0 + d, vl);
+        auto a1 = __riscv_vle32_v_f32m2(u1 + d, vl);
+        auto a2 = __riscv_vle32_v_f32m2(u2 + d, vl);
+        auto a3 = __riscv_vle32_v_f32m2(u3 + d, vl);
+        for (int j = 0; j < nkeys; ++j) {
+            const auto bits = __riscv_vle16_v_u16m1(
+                    reinterpret_cast<const uint16_t *>(rows[j] + d), vl);
+            const auto vv = __riscv_vfwcvt_f_f_v_f32m2(
+                    __riscv_vreinterpret_v_u16m1_f16m1(bits), vl);
+            a0 = __riscv_vfmacc_vf_f32m2(a0, p0[j], vv, vl);
+            a1 = __riscv_vfmacc_vf_f32m2(a1, p1[j], vv, vl);
+            a2 = __riscv_vfmacc_vf_f32m2(a2, p2[j], vv, vl);
+            a3 = __riscv_vfmacc_vf_f32m2(a3, p3[j], vv, vl);
+        }
+        __riscv_vse32_v_f32m2(u0 + d, a0, vl);
+        __riscv_vse32_v_f32m2(u1 + d, a1, vl);
+        __riscv_vse32_v_f32m2(u2 + d, a2, vl);
+        __riscv_vse32_v_f32m2(u3 + d, a3, vl);
+        d += vl;
+    }
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9199,6 +9232,21 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     }
 #endif
 
+#if defined(__riscv_v) && defined(__riscv_zvfh)
+    static const bool pv_f16_requested = []() {
+        const char * e = std::getenv("GGML_RVV_FA_PV_F16");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    const bool pv_f16 = pv_f16_requested && __riscv_vlenb() == 128 &&
+                        kv_type == GGML_TYPE_F16 && Q_TILE_SZ % 4 == 0;
+    if (pv_f16) {
+        static std::atomic_flag once = ATOMIC_FLAG_INIT;
+        if (!once.test_and_set(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[GGML FLASH_ATTN] FP16 V load, FP32 P/U, 4-row PV\n");
+        }
+    }
+#endif
+
     // with kv_rows the loop runs over the mask columns and reads K/V rows through kv_rows
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
@@ -9286,7 +9334,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         }
 
         memset(K_f32, 0, DK * KV_TILE_SZ * sizeof(float));
-        memset(V32,   0, KV_TILE_SZ * DV * sizeof(float));
+#if defined(__riscv_v) && defined(__riscv_zvfh)
+        if (!pv_f16)
+#endif
+        {
+            memset(V32, 0, KV_TILE_SZ * DV * sizeof(float));
+        }
 
         for (int64_t ic = 0; ic < n_kv_cols; ic += KV_TILE_SZ) {
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, n_kv_cols - ic);
@@ -9403,21 +9456,42 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
 
             // V accumulation: VKQ32 += softmax(KQ) * V
-            // Pack V tile to contiguous F32, zero-padded
-            for (int tk = 0; tk < kv_tile; tk++) {
-                const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
-                if (kv_type == GGML_TYPE_F16) {
-                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
-                } else {
-                    memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
-                }
-            }
             for (int tq = 0; tq < Q_TILE_SZ; tq++) {
                 if (skip[tq]) {
                     memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
                 }
             }
-            simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
+#if defined(__riscv_v) && defined(__riscv_zvfh)
+            if (pv_f16) {
+                // Preserve the ordinary cache layout and actual row mapping.
+                // Only real history columns are read; padding contributes zero.
+                const ggml_fp16_t * vr[KV_TILE_SZ];
+                for (int tk = 0; tk < kv_tile; ++tk) {
+                    vr[tk] = (const ggml_fp16_t *)((const char *)v->data +
+                            kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3);
+                }
+                for (int tq = 0; tq < Q_TILE_SZ; tq += 4) {
+                    ggml_rvv_fa_pv_f16_x4(
+                        VKQ32 + (tq + 0)*DV, VKQ32 + (tq + 1)*DV,
+                        VKQ32 + (tq + 2)*DV, VKQ32 + (tq + 3)*DV,
+                        KQ + (tq + 0)*KV_TILE_SZ, KQ + (tq + 1)*KV_TILE_SZ,
+                        KQ + (tq + 2)*KV_TILE_SZ, KQ + (tq + 3)*KV_TILE_SZ,
+                        vr, kv_tile, DV);
+                }
+            } else
+#endif
+            {
+                // Original F32 packing and GEMM fallback.
+                for (int tk = 0; tk < kv_tile; tk++) {
+                    const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
+                    if (kv_type == GGML_TYPE_F16) {
+                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
+                    } else {
+                        memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
+                    }
+                }
+                simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
+            }
         }
 
         // sinks (apply only to valid rows in the tile)
